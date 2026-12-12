@@ -1,411 +1,400 @@
-using System.Collections.Generic;
 using UnityEngine;
 using UnityEngine.Rendering;
 using ZombieCore;
 
 namespace ZombieGame
 {
-    /// <summary>Общие размеры карты.</summary>
-    public static class World
+    /// <summary>Процедурная промзона 200x200: заправка, ангар, два дома, заборы, дороги, машины.</summary>
+    public static class WorldBuilder
     {
-        public const float HalfSize = 100f;
-        public const float RoadWidth = 14f;
-        public const float PlayerSpawnHeight = 0.05f;
-    }
+        private static readonly Color CarRust = new Color(0.22f, 0.12f, 0.09f);
+        private static readonly Color CarBlue = new Color(0.10f, 0.16f, 0.20f);
+        private static readonly Color CarGrey = new Color(0.16f, 0.16f, 0.17f);
 
-    /// <summary>Кэш материалов: один материал на ключ, чтобы не плодить копии.</summary>
-    public static class MaterialCache
-    {
-        private static readonly Dictionary<string, Material> Cache = new Dictionary<string, Material>();
-
-        public static Material Glass
+        public static void Build(Transform root)
         {
-            get { return Get("glass", new Color(0.35f, 0.5f, 0.55f, 0.45f), 0.2f, 0.95f); }
+            World.Reset();
+            Ground(root);
+            Roads(root);
+            PerimeterFence(root);
+            GasStation(root, new Vector3(-58f, 0f, -52f));
+            Hangar(root, new Vector3(56f, 0f, -58f));
+            HouseA(root, new Vector3(-54f, 0f, 54f));
+            HouseB(root, new Vector3(58f, 0f, 50f));
+            ContainerYard(root);
+            CarWrecks(root);
+            BarrelField(root);
+            Debris(root);
+            TruckPad(root);
+            BuildSpawnPoints();
+            BuildLootSpots();
         }
 
-        public static Material Emissive
+        private static void Ground(Transform root)
         {
-            get { return Get("emissive", new Color(1f, 0.92f, 0.7f), 0f, 0.6f, true); }
-        }
-
-        public static Material EmissiveWarm
-        {
-            get { return Get("emissive_warm", new Color(1f, 0.72f, 0.35f), 0f, 0.6f, true); }
-        }
-
-        public static Material EmissiveCyan
-        {
-            get { return Get("emissive_cyan", new Color(0.3f, 0.95f, 1f), 0f, 0.7f, true); }
-        }
-
-        public static Material EmissiveOrange
-        {
-            get { return Get("emissive_orange", new Color(1f, 0.5f, 0.15f), 0f, 0.7f, true); }
-        }
-
-        public static Material EmissiveRed
-        {
-            get { return Get("emissive_red", new Color(1f, 0.22f, 0.12f), 0f, 0.7f, true); }
-        }
-
-        public static Material EmissiveViolet
-        {
-            get { return Get("emissive_violet", new Color(0.72f, 0.4f, 1f), 0f, 0.7f, true); }
-        }
-
-        public static Material Get(string key, Color color, float metallic = 0f, float smoothness = 0.4f, bool emissive = false)
-        {
-            Material cached;
-            if (Cache.TryGetValue(key, out cached) && cached != null) return cached;
-
-            Shader shader = Shader.Find("Universal Render Pipeline/Lit");
-            if (shader == null) shader = Shader.Find("Standard");
-            Material material = new Material(shader);
-            material.name = key;
-
-            if (material.HasProperty("_BaseColor")) material.SetColor("_BaseColor", color);
-            if (material.HasProperty("_Color")) material.SetColor("_Color", color);
-            if (material.HasProperty("_Metallic")) material.SetFloat("_Metallic", metallic);
-            if (material.HasProperty("_Smoothness")) material.SetFloat("_Smoothness", smoothness);
-            if (material.HasProperty("_Glossiness")) material.SetFloat("_Glossiness", smoothness);
-
-            if (emissive)
-            {
-                material.EnableKeyword("_EMISSION");
-                if (material.HasProperty("_EmissionColor")) material.SetColor("_EmissionColor", color * 2.2f);
-            }
-
-            if (color.a < 0.99f)
-            {
-                material.SetFloat("_Surface", 1f);
-                material.SetFloat("_Blend", 0f);
-                material.SetInt("_SrcBlend", (int)BlendMode.SrcAlpha);
-                material.SetInt("_DstBlend", (int)BlendMode.OneMinusSrcAlpha);
-                material.SetInt("_ZWrite", 0);
-                material.EnableKeyword("_SURFACE_TYPE_TRANSPARENT");
-                material.renderQueue = 3000;
-            }
-
-            Cache[key] = material;
-            return material;
-        }
-
-        public static void Clear()
-        {
-            Cache.Clear();
-        }
-    }
-
-    /// <summary>Быстрое создание примитивов с материалом и коллайдером.</summary>
-    public static class Part
-    {
-        public static GameObject Create(Transform parent, string name, Vector3 localPosition, Vector3 localScale, Material material, bool keepCollider = true)
-        {
-            GameObject go = GameObject.CreatePrimitive(PrimitiveType.Cube);
-            go.name = name;
-            if (parent != null) go.transform.SetParent(parent, false);
-            go.transform.localPosition = localPosition;
-            go.transform.localScale = localScale;
-            Renderer r = go.GetComponent<Renderer>();
-            if (r != null && material != null) r.sharedMaterial = material;
-            if (!keepCollider)
-            {
-                Collider c = go.GetComponent<Collider>();
-                if (c != null) Object.Destroy(c);
-            }
-            return go;
-        }
-
-        public static GameObject Create(Transform parent, string name, Vector3 localPosition, Vector3 localScale, Material material, Quaternion localRotation, bool keepCollider = true)
-        {
-            GameObject go = Create(parent, name, localPosition, localScale, material, keepCollider);
-            go.transform.localRotation = localRotation;
-            return go;
-        }
-    }
-
-    /// <summary>Карта 200×200: дороги, заправка, ангар, дома, забор, машины, мусор.</summary>
-    public sealed class WorldBuilder : MonoBehaviour
-    {
-        public Vector3 PlayerSpawn { get; private set; }
-        public SludgeField Sludge { get; private set; }
-        public Renderer GroundRenderer { get; private set; }
-
-        public float SludgeSecondsRemaining
-        {
-            get { return Sludge == null ? 0f : Sludge.SecondsRemaining; }
-        }
-
-        private Transform _root;
-        private Rng _rng;
-
-        public void Build(Rng rng)
-        {
-            _rng = rng ?? new Rng(1);
-            WorldObstacles.Clear();
-
-            _root = new GameObject("WorldRoot").transform;
-            _root.SetParent(transform, false);
-
-            Sludge = new SludgeField(World.HalfSize, World.HalfSize, 0.20f, 14f, 5f);
-            PlayerSpawn = new Vector3(0f, World.PlayerSpawnHeight, -3f);
-
-            BuildGround();
-            BuildRoads();
-            BuildFence();
-            BuildStation(new Vector3(-34f, 0f, 26f));
-            BuildHangar(new Vector3(36f, 0f, -32f));
-            BuildHouse(new Vector3(-38f, 0f, -34f), 18f, 12f);
-            BuildHouse(new Vector3(44f, 0f, 34f), 14f, 16f);
-            BuildCars();
-            BuildDebris();
-            BuildLamps();
-        }
-
-        public void SludgeStep(float dt)
-        {
-            if (Sludge == null) return;
-            Sludge.Step(dt);
-        }
-
-        public V2 RandomSpawnPoint(Rng rng, Vector3 origin, float minDistance)
-        {
-            for (int i = 0; i < 24; i++)
-            {
-                float angle = rng.Range(0f, 360f);
-                float dist = rng.Range(minDistance, minDistance + 32f);
-                float x = origin.x + Mathf.Cos(angle * Mathf.Deg2Rad) * dist;
-                float z = origin.z + Mathf.Sin(angle * Mathf.Deg2Rad) * dist;
-                x = Mathf.Clamp(x, -92f, 92f);
-                z = Mathf.Clamp(z, -92f, 92f);
-                if (Vector2.Distance(new Vector2(x, z), new Vector2(origin.x, origin.z)) >= minDistance)
-                {
-                    return new V2(x, z);
-                }
-            }
-            return new V2(origin.x + minDistance, origin.z);
-        }
-
-        private void BuildGround()
-        {
-            Material groundMaterial = MaterialCache.Get("ground", new Color(0.16f, 0.15f, 0.135f), 0f, 0.18f);
             GameObject ground = GameObject.CreatePrimitive(PrimitiveType.Plane);
             ground.name = "Ground";
-            ground.transform.SetParent(_root, false);
-            ground.transform.position = Vector3.zero;
+            ground.transform.SetParent(root, false);
             ground.transform.localScale = new Vector3(World.HalfSize * 2f / 10f, 1f, World.HalfSize * 2f / 10f);
-            GroundRenderer = ground.GetComponent<Renderer>();
-            GroundRenderer.sharedMaterial = groundMaterial;
+            Renderer r = ground.GetComponent<Renderer>();
+            r.sharedMaterial = Palette.AsphaltMat;
+            r.receiveShadows = true;
+            r.shadowCastingMode = ShadowCastingMode.Off;
+
+            Geo.Box(root, "DirtPatchWest", new Vector3(-70f, 0.005f, 20f), new Vector3(45f, 0.01f, 60f), Mat.Solid(new Color(0.13f, 0.11f, 0.09f)), 0f, false);
+            Geo.Box(root, "DirtPatchEast", new Vector3(70f, 0.005f, 10f), new Vector3(45f, 0.01f, 55f), Mat.Solid(new Color(0.11f, 0.10f, 0.08f)), 0f, false);
         }
 
-        private void BuildRoads()
+        private static void Roads(Transform root)
         {
-            Material asphalt = MaterialCache.Get("asphalt", new Color(0.12f, 0.12f, 0.125f), 0f, 0.28f);
-            Part.Create(_root, "RoadX", new Vector3(0f, 0.01f, 0f), new Vector3(World.HalfSize * 2f, 0.02f, World.RoadWidth), asphalt, false);
-            Part.Create(_root, "RoadZ", new Vector3(0f, 0.012f, 0f), new Vector3(World.RoadWidth, 0.02f, World.HalfSize * 2f), asphalt, false);
+            Geo.Box(root, "RoadX", new Vector3(0f, 0.02f, 0f), new Vector3(200f, 0.04f, 14f), Palette.RoadMat, 0f, false);
+            Geo.Box(root, "RoadZ", new Vector3(0f, 0.02f, 0f), new Vector3(12f, 0.04f, 200f), Palette.RoadMat, 0f, false);
 
-            Material line = MaterialCache.Get("road_line", new Color(0.62f, 0.58f, 0.42f), 0f, 0.3f);
-            for (float z = -88f; z <= 88f; z += 8f)
+            for (int i = -9; i <= 9; i++)
             {
-                Part.Create(_root, "LineZ", new Vector3(0f, 0.03f, z), new Vector3(0.3f, 0.02f, 3.2f), line, false);
+                if (Mathf.Abs(i) <= 1) continue;
+                Geo.Box(root, "MarkX", new Vector3(i * 10f, 0.05f, 0f), new Vector3(4.2f, 0.02f, 0.22f), Palette.ConcreteMat, 0f, false);
+                Geo.Box(root, "MarkZ", new Vector3(0f, 0.05f, i * 10f), new Vector3(0.22f, 0.02f, 4.2f), Palette.ConcreteMat, 0f, false);
             }
-            for (float x = -88f; x <= 88f; x += 8f)
+
+            Geo.Box(root, "CurbNorth", new Vector3(0f, 0.12f, 7.4f), new Vector3(200f, 0.24f, 0.7f), Palette.ConcreteMat, 0f, false);
+            Geo.Box(root, "CurbSouth", new Vector3(0f, 0.12f, -7.4f), new Vector3(200f, 0.24f, 0.7f), Palette.ConcreteMat, 0f, false);
+            Geo.Box(root, "CurbEast", new Vector3(6.4f, 0.12f, 0f), new Vector3(0.7f, 0.24f, 200f), Palette.ConcreteMat, 0f, false);
+            Geo.Box(root, "CurbWest", new Vector3(-6.4f, 0.12f, 0f), new Vector3(0.7f, 0.24f, 200f), Palette.ConcreteMat, 0f, false);
+        }
+
+        private static void PerimeterFence(Transform root)
+        {
+            FenceLine(root, new Vector3(-96f, 0f, -96f), new Vector3(96f, 0f, -96f));
+            FenceLine(root, new Vector3(-96f, 0f, 96f), new Vector3(96f, 0f, 96f));
+            FenceLine(root, new Vector3(-96f, 0f, -96f), new Vector3(-96f, 0f, 96f));
+            FenceLine(root, new Vector3(96f, 0f, -96f), new Vector3(96f, 0f, 96f));
+        }
+
+        public static void FenceLine(Transform root, Vector3 from, Vector3 to, float height = 3f)
+        {
+            Vector3 delta = to - from;
+            float length = delta.magnitude;
+            if (length < 0.01f) return;
+            Vector3 dir = delta / length;
+            int segments = Mathf.Max(1, Mathf.RoundToInt(length / 4f));
+            Material mat = Palette.FenceMat;
+            for (int i = 0; i <= segments; i++)
             {
-                Part.Create(_root, "LineX", new Vector3(x, 0.03f, 0f), new Vector3(3.2f, 0.02f, 0.3f), line, false);
+                Vector3 p = from + dir * (length * i / segments);
+                Geo.Cylinder(root, "FencePost", p + Vector3.up * (height * 0.5f), 0.09f, height, mat, false);
+            }
+            for (int i = 0; i < segments; i++)
+            {
+                Vector3 p = from + dir * (length * (i + 0.5f) / segments);
+                Quaternion rot = Quaternion.LookRotation(dir, Vector3.up);
+                GameObject rail = Geo.Box(root, "FenceRail", p + Vector3.up * height * 0.85f, new Vector3(length / segments, 0.12f, 0.08f), mat, 0f, false);
+                rail.transform.rotation = rot;
+                GameObject rail2 = Geo.Box(root, "FenceRail", p + Vector3.up * height * 0.3f, new Vector3(length / segments, 0.1f, 0.07f), mat, 0f, false);
+                rail2.transform.rotation = rot;
+
+                GameObject panel = Geo.Box(root, "FencePanel", p + Vector3.up * height * 0.55f, new Vector3(length / segments, height * 0.8f, 0.12f), Mat.Solid(new Color(0.16f, 0.17f, 0.17f), 0.3f, 0.3f), 0f, true);
+                panel.transform.rotation = rot;
             }
         }
 
-        private void BuildFence()
+        private static void GasStation(Transform root, Vector3 origin)
         {
-            Material fence = MaterialCache.Get("fence", new Color(0.22f, 0.22f, 0.2f), 0.6f, 0.4f);
-            float edge = World.HalfSize - 2f;
-            for (float t = -edge; t <= edge; t += 6f)
+            Geo.Box(root, "GasPad", origin + new Vector3(0f, 0.06f, 0f), new Vector3(26f, 0.12f, 22f), Palette.ConcreteMat, 0f, false);
+
+            Geo.Box(root, "GasCanopy", origin + new Vector3(0f, 5.4f, 2f), new Vector3(20f, 0.6f, 14f), Palette.DarkMetalMat, 0f, true);
+            Geo.Box(root, "GasCanopyStripe", origin + new Vector3(0f, 5.75f, 2f), new Vector3(20.4f, 0.16f, 3f), Mat.Solid(new Color(0.5f, 0.1f, 0.07f)), 0f, false);
+            for (int x = -1; x <= 1; x += 2)
             {
-                Part.Create(_root, "FenceN", new Vector3(t, 1.1f, edge), new Vector3(6f, 2.2f, 0.12f), fence);
-                Part.Create(_root, "FenceS", new Vector3(t, 1.1f, -edge), new Vector3(6f, 2.2f, 0.12f), fence);
-                Part.Create(_root, "FenceE", new Vector3(edge, 1.1f, t), new Vector3(0.12f, 2.2f, 6f), fence);
-                Part.Create(_root, "FenceW", new Vector3(-edge, 1.1f, t), new Vector3(0.12f, 2.2f, 6f), fence);
+                for (int z = -1; z <= 1; z += 2)
+                {
+                    Geo.Cylinder(root, "GasPillar", origin + new Vector3(x * 8.5f, 2.7f, 2f + z * 5.5f), 0.32f, 5.4f, Palette.MetalMat, true);
+                }
             }
-        }
 
-        private void BuildStation(Vector3 center)
-        {
-            Material wall = MaterialCache.Get("station_wall", new Color(0.42f, 0.36f, 0.24f), 0f, 0.25f);
-            Material roof = MaterialCache.Get("station_roof", new Color(0.3f, 0.12f, 0.1f), 0.1f, 0.35f);
-            Material glass = MaterialCache.Glass;
-
-            GameObject station = new GameObject("GasStation");
-            station.transform.SetParent(_root, false);
-            station.transform.position = center;
-
-            Part.Create(station.transform, "Store", new Vector3(0f, 2.4f, 8f), new Vector3(12f, 4.8f, 8f), wall);
-            Part.Create(station.transform, "StoreRoof", new Vector3(0f, 5f, 8f), new Vector3(13f, 0.4f, 9f), roof);
-            Part.Create(station.transform, "Window", new Vector3(-3f, 2.8f, 11.95f), new Vector3(3.4f, 1.6f, 0.1f), glass, false);
-            Part.Create(station.transform, "Door", new Vector3(3f, 1.6f, 11.95f), new Vector3(1.8f, 3.2f, 0.12f), roof, false);
-
-            Part.Create(station.transform, "Canopy", new Vector3(0f, 5.6f, 0f), new Vector3(16f, 0.5f, 12f), roof, false);
-            Part.Create(station.transform, "Column1", new Vector3(-7f, 2.8f, -5f), new Vector3(0.7f, 5.6f, 0.7f), wall);
-            Part.Create(station.transform, "Column2", new Vector3(7f, 2.8f, -5f), new Vector3(0.7f, 5.6f, 0.7f), wall);
-            Part.Create(station.transform, "Column3", new Vector3(-7f, 2.8f, 5f), new Vector3(0.7f, 5.6f, 0.7f), wall);
-            Part.Create(station.transform, "Column4", new Vector3(7f, 2.8f, 5f), new Vector3(0.7f, 5.6f, 0.7f), wall);
-
-            Material pump = MaterialCache.Get("pump", new Color(0.55f, 0.12f, 0.1f), 0.3f, 0.5f);
             for (int i = 0; i < 2; i++)
             {
-                Part.Create(station.transform, "Pump", new Vector3(-3.5f + i * 7f, 1.1f, 1f), new Vector3(1.2f, 2.2f, 0.8f), pump);
+                Vector3 pumpPos = origin + new Vector3(-4f + i * 8f, 0f, 2f);
+                Geo.Box(root, "PumpIsland", pumpPos + Vector3.up * 0.2f, new Vector3(1.8f, 0.4f, 9f), Palette.ConcreteMat, 0f, true);
+                Geo.Box(root, "Pump", pumpPos + new Vector3(0f, 1.2f, -2f), new Vector3(1.1f, 1.7f, 0.8f), Mat.Solid(new Color(0.55f, 0.12f, 0.1f)), 0f, true);
+                Geo.Box(root, "PumpScreen", pumpPos + new Vector3(0f, 1.5f, -1.58f), new Vector3(0.6f, 0.35f, 0.05f), Mat.Emissive(new Color(0.4f, 0.9f, 0.45f), 1.4f), 0f, false);
+                Geo.Box(root, "PumpBody", pumpPos + new Vector3(0f, 1.2f, 2f), new Vector3(1.1f, 1.7f, 0.8f), Mat.Solid(new Color(0.55f, 0.12f, 0.1f)), 0f, true);
             }
 
-            AddObstacle(center + new Vector3(0f, 0f, 8f), 7.5f);
-            AddObstacle(center + new Vector3(-7f, 0f, -5f), 0.6f);
-            AddObstacle(center + new Vector3(7f, 0f, -5f), 0.6f);
-        }
+            Vector3 shop = origin + new Vector3(-2f, 0f, -12f);
+            BuildingShell(root, shop, new Vector3(16f, 6.5f, 9f), Palette.ConcreteMat, true, true);
+            Geo.Box(root, "ShopSign", shop + new Vector3(0f, 5.2f, 4.7f), new Vector3(9f, 1.2f, 0.18f), Mat.Emissive(new Color(0.95f, 0.35f, 0.12f), 2.2f), 0f, false);
+            Geo.Box(root, "ShopWindow", shop + new Vector3(-4.4f, 2.6f, 4.6f), new Vector3(3.4f, 1.7f, 0.1f), Mat.Emissive(new Color(0.9f, 0.6f, 0.25f), 1.2f), 0f, false);
+            Geo.Box(root, "ShopDoor", shop + new Vector3(3.6f, 1.4f, 4.6f), new Vector3(1.8f, 2.8f, 0.12f), Palette.DarkMetalMat, 0f, false);
 
-        private void BuildHangar(Vector3 center)
-        {
-            Material metal = MaterialCache.Get("hangar_metal", new Color(0.26f, 0.29f, 0.3f), 0.75f, 0.45f);
-            Material wall = MaterialCache.Get("hangar_wall", new Color(0.2f, 0.21f, 0.22f), 0.4f, 0.3f);
+            World.AddObstacle(shop, 9f);
+            World.AddObstacle(origin + new Vector3(0f, 0f, 2f), 7f);
 
-            GameObject hangar = new GameObject("Hangar");
-            hangar.transform.SetParent(_root, false);
-            hangar.transform.position = center;
-
-            Part.Create(hangar.transform, "Back", new Vector3(0f, 4f, -10f), new Vector3(26f, 8f, 0.8f), wall);
-            Part.Create(hangar.transform, "Left", new Vector3(-13f, 4f, 0f), new Vector3(0.8f, 8f, 20f), wall);
-            Part.Create(hangar.transform, "Right", new Vector3(13f, 4f, 0f), new Vector3(0.8f, 8f, 20f), wall);
-            Part.Create(hangar.transform, "Roof", new Vector3(0f, 8.2f, 0f), new Vector3(27f, 0.6f, 21f), metal, false);
-
-            Material container = MaterialCache.Get("container", new Color(0.24f, 0.34f, 0.36f), 0.5f, 0.4f);
-            Part.Create(hangar.transform, "Container1", new Vector3(-7f, 1.4f, -3f), new Vector3(6f, 2.8f, 2.4f), container);
-            Part.Create(hangar.transform, "Container2", new Vector3(-7f, 1.4f, 0f), new Vector3(6f, 2.8f, 2.4f), container);
-            Part.Create(hangar.transform, "Container3", new Vector3(5f, 1.4f, 4f), new Vector3(2.4f, 2.8f, 5.6f), container);
-
-            AddObstacle(center + new Vector3(0f, 0f, -10f), 13f);
-            AddObstacle(center + new Vector3(-7f, 0f, -1.5f), 4f);
-        }
-
-        private void BuildHouse(Vector3 center, float width, float depth)
-        {
-            Material wall = MaterialCache.Get("house_wall", new Color(0.34f, 0.3f, 0.26f), 0f, 0.2f);
-            Material roof = MaterialCache.Get("house_roof", new Color(0.2f, 0.15f, 0.13f), 0.1f, 0.3f);
-
-            GameObject house = new GameObject("House");
-            house.transform.SetParent(_root, false);
-            house.transform.position = center;
-
-            float h = 5.4f;
-            Part.Create(house.transform, "Body", new Vector3(0f, h * 0.5f, 0f), new Vector3(width, h, depth), wall);
-            Part.Create(house.transform, "Roof", new Vector3(0f, h + 0.35f, 0f), new Vector3(width + 1f, 0.7f, depth + 1f), roof, false);
-
-            Material window = MaterialCache.Glass;
-            Part.Create(house.transform, "Win1", new Vector3(-width * 0.25f, 2.6f, depth * 0.5f + 0.02f), new Vector3(2.2f, 1.4f, 0.1f), window, false);
-            Part.Create(house.transform, "Win2", new Vector3(width * 0.25f, 2.6f, depth * 0.5f + 0.02f), new Vector3(2.2f, 1.4f, 0.1f), window, false);
-
-            AddObstacle(center, Mathf.Max(width, depth) * 0.5f);
-        }
-
-        private void BuildCars()
-        {
-            Material body = MaterialCache.Get("car_body", new Color(0.28f, 0.24f, 0.2f), 0.5f, 0.55f);
-            Material rusted = MaterialCache.Get("car_rust", new Color(0.32f, 0.19f, 0.12f), 0.2f, 0.3f);
-            Material tire = MaterialCache.Get("tire", new Color(0.04f, 0.04f, 0.045f), 0.05f, 0.3f);
-
-            Vector3[] spots =
+            for (int i = 0; i < 6; i++)
             {
-                new Vector3(14f, 0f, 22f), new Vector3(-22f, 0f, -14f), new Vector3(26f, 0f, 8f),
-                new Vector3(-12f, 0f, 44f), new Vector3(52f, 0f, -12f), new Vector3(-56f, 0f, -48f),
-                new Vector3(18f, 0f, -58f), new Vector3(-70f, 0f, 12f)
+                Vector3 p = origin + new Vector3(11f + (i % 2) * 1.2f, 0f, -8f + i * 2.4f);
+                Barrel(root, p, i % 3 == 0);
+            }
+            Geo.Box(root, "GasCrate", origin + new Vector3(10f, 0.4f, 9f), new Vector3(1.2f, 0.8f, 1.2f), Palette.WoodMat, 20f, true);
+        }
+
+        private static void Hangar(Transform root, Vector3 origin)
+        {
+            Geo.Box(root, "HangarPad", origin + new Vector3(0f, 0.08f, 0f), new Vector3(46f, 0.16f, 30f), Palette.ConcreteMat, 0f, false);
+            Material wall = Mat.Solid(new Color(0.20f, 0.23f, 0.22f), 0.25f, 0.3f);
+
+            Geo.Box(root, "HangarBack", origin + new Vector3(0f, 6f, -14f), new Vector3(46f, 12f, 0.7f), wall, 0f, true);
+            Geo.Box(root, "HangarLeft", origin + new Vector3(-22.6f, 6f, 0f), new Vector3(0.7f, 12f, 28f), wall, 0f, true);
+            Geo.Box(root, "HangarRight", origin + new Vector3(22.6f, 6f, 0f), new Vector3(0.7f, 12f, 28f), wall, 0f, true);
+            Geo.Box(root, "HangarFrontLeft", origin + new Vector3(-15f, 6f, 14f), new Vector3(16f, 12f, 0.7f), wall, 0f, true);
+            Geo.Box(root, "HangarFrontRight", origin + new Vector3(15f, 6f, 14f), new Vector3(16f, 12f, 0.7f), wall, 0f, true);
+            Geo.Box(root, "HangarRoof", origin + new Vector3(0f, 12.2f, 0f), new Vector3(46f, 0.7f, 30f), Palette.DarkMetalMat, 0f, true);
+            Geo.Box(root, "HangarBeam", origin + new Vector3(0f, 11.4f, 0f), new Vector3(46f, 0.5f, 0.5f), wall, 0f, false);
+
+            Geo.Cylinder(root, "AviationPole", origin + new Vector3(-20f, 7f, 15f), 0.16f, 14f, Palette.MetalMat, true);
+            Geo.Sphere(root, "AviationLight", origin + new Vector3(-20f, 14.2f, 15f), 0.7f, Mat.Emissive(new Color(1f, 0.12f, 0.08f), 3.5f), false);
+
+            Container(root, origin + new Vector3(-12f, 0f, -8f), 90f, new Color(0.20f, 0.28f, 0.24f));
+            Container(root, origin + new Vector3(0f, 0f, -9f), 90f, new Color(0.32f, 0.18f, 0.12f));
+            Container(root, origin + new Vector3(12f, 0f, -8f), 90f, new Color(0.16f, 0.20f, 0.28f));
+            Container(root, origin + new Vector3(-14f, 2.8f, -8f), 90f, new Color(0.28f, 0.24f, 0.14f));
+
+            for (int i = 0; i < 4; i++)
+            {
+                Geo.Box(root, "HangarCrate", origin + new Vector3(8f + i * 2.2f, 0.5f, 6f), new Vector3(1.5f, 1f, 1.5f), Palette.WoodMat, i * 13f, true);
+            }
+            Geo.Box(root, "HangarWorkbench", origin + new Vector3(-16f, 0.45f, 4f), new Vector3(6f, 0.9f, 1.4f), Palette.MetalMat, 0f, true);
+            Geo.Box(root, "HangarLampBar", origin + new Vector3(0f, 10.8f, 0f), new Vector3(18f, 0.2f, 0.4f), Mat.Emissive(new Color(0.9f, 0.75f, 0.55f), 1.6f), 0f, false);
+
+            World.AddObstacle(origin + new Vector3(0f, 0f, -14f), 22f);
+            World.AddObstacle(origin + new Vector3(-22f, 0f, 0f), 8f);
+            World.AddObstacle(origin + new Vector3(22f, 0f, 0f), 8f);
+            World.AddObstacle(origin + new Vector3(-15f, 0f, 14f), 6f);
+            World.AddObstacle(origin + new Vector3(15f, 0f, 14f), 6f);
+        }
+
+        private static void HouseA(Transform root, Vector3 origin)
+        {
+            BuildingShell(root, origin, new Vector3(18f, 7f, 13f), Mat.Solid(new Color(0.27f, 0.24f, 0.21f)), true, false);
+            Geo.Box(root, "HouseARoof", origin + new Vector3(0f, 7.4f, 0f), new Vector3(19.6f, 0.6f, 14.6f), Mat.Solid(new Color(0.14f, 0.10f, 0.09f)), 0f, true);
+            Geo.Box(root, "HouseAWin1", origin + new Vector3(-6f, 3.2f, 6.6f), new Vector3(2.6f, 1.5f, 0.12f), Mat.Emissive(new Color(0.5f, 0.7f, 1f), 0.9f), 0f, false);
+            Geo.Box(root, "HouseAWin2", origin + new Vector3(2f, 3.2f, 6.6f), new Vector3(2.6f, 1.5f, 0.12f), Mat.Emissive(new Color(0.5f, 0.7f, 1f), 0.5f), 0f, false);
+            Geo.Box(root, "HouseADoor", origin + new Vector3(6.5f, 1.5f, 6.6f), new Vector3(1.6f, 3f, 0.15f), Palette.WoodMat, 0f, false);
+            Geo.Box(root, "HouseAPorch", origin + new Vector3(0f, 0.16f, 7.6f), new Vector3(8f, 0.32f, 3f), Palette.ConcreteMat, 0f, false);
+            Geo.Box(root, "HouseAFence", origin + new Vector3(0f, 0f, 12f), new Vector3(24f, 0.1f, 0.1f), Palette.ConcreteMat, 0f, false);
+            FenceLine(root, origin + new Vector3(-11f, 0f, 7f), origin + new Vector3(-11f, 0f, 15f), 2.2f);
+            FenceLine(root, origin + new Vector3(11f, 0f, 7f), origin + new Vector3(11f, 0f, 15f), 2.2f);
+
+            Geo.Cylinder(root, "HouseAWaterTower", origin + new Vector3(-11f, 3f, -8f), 2.2f, 6f, Palette.RustMat, true);
+            Barrel(root, origin + new Vector3(9f, 0f, 9f), false);
+            Barrel(root, origin + new Vector3(10.2f, 0f, 7.6f), true);
+
+            World.AddObstacle(origin, 11f);
+            World.AddObstacle(origin + new Vector3(0f, 0f, 7.6f), 5f);
+        }
+
+        private static void HouseB(Transform root, Vector3 origin)
+        {
+            BuildingShell(root, origin, new Vector3(14f, 8f, 18f), Mat.Solid(new Color(0.24f, 0.22f, 0.19f)), false, true);
+            Geo.Box(root, "HouseBRoof", origin + new Vector3(0f, 8.4f, 0f), new Vector3(15.6f, 0.6f, 19.6f), Mat.Solid(new Color(0.12f, 0.09f, 0.08f)), 0f, true);
+            Geo.Box(root, "HouseBWin", origin + new Vector3(-7.2f, 3.6f, 3f), new Vector3(0.12f, 1.8f, 3.4f), Mat.Emissive(new Color(1f, 0.55f, 0.25f), 1.1f), 0f, false);
+            Geo.Box(root, "HouseBWin2", origin + new Vector3(-7.2f, 6f, -4f), new Vector3(0.12f, 1.4f, 2.4f), Mat.Emissive(new Color(1f, 0.45f, 0.2f), 0.7f), 0f, false);
+            Geo.Box(root, "HouseBDoor", origin + new Vector3(-7.2f, 1.5f, 7f), new Vector3(0.15f, 3f, 1.7f), Palette.WoodMat, 0f, false);
+            Geo.Box(root, "HouseBGarage", origin + new Vector3(10f, 2f, -2f), new Vector3(8f, 4f, 9f), Mat.Solid(new Color(0.2f, 0.2f, 0.18f)), 0f, true);
+            Geo.Box(root, "HouseBGarageDoor", origin + new Vector3(10f, 1.8f, 2.6f), new Vector3(6.4f, 3.4f, 0.2f), Palette.MetalMat, 0f, false);
+            FenceLine(root, origin + new Vector3(-9f, 0f, -10f), origin + new Vector3(-9f, 0f, -3f), 2f);
+            FenceLine(root, origin + new Vector3(-9f, 0f, -10f), origin + new Vector3(0f, 0f, -10f), 2f);
+            CarWreck(root, origin + new Vector3(4f, 0f, 12f), 24f, CarBlue);
+            World.AddObstacle(origin, 10f);
+            World.AddObstacle(origin + new Vector3(10f, 0f, -2f), 6f);
+        }
+
+        /// <summary>Коробка стен с проёмом (дверью) в одной стене и окнами.</summary>
+        private static void BuildingShell(Transform root, Vector3 origin, Vector3 size, Material mat, bool doorNorth, bool doorSouth)
+        {
+            float halfX = size.x * 0.5f;
+            float halfZ = size.z * 0.5f;
+            float h = size.y;
+            float t = 0.5f;
+
+            Geo.Box(root, "WallNorthL", origin + new Vector3(-halfX * 0.6f, h * 0.5f, halfZ), new Vector3(halfX * 0.8f, h, t), mat, 0f, true);
+            Geo.Box(root, "WallNorthR", origin + new Vector3(halfX * 0.6f, h * 0.5f, halfZ), new Vector3(halfX * 0.8f, h, t), mat, 0f, true);
+            Geo.Box(root, "WallNorthTop", origin + new Vector3(0f, h - 0.6f, halfZ), new Vector3(halfX * 0.4f, 1.2f, t), mat, 0f, true);
+            Geo.Box(root, "WallSouth", origin + new Vector3(0f, h * 0.5f, -halfZ), new Vector3(size.x, h, t), mat, 0f, true);
+            Geo.Box(root, "WallWest", origin + new Vector3(-halfX, h * 0.5f, 0f), new Vector3(t, h, size.z), mat, 0f, true);
+            Geo.Box(root, "WallEast", origin + new Vector3(halfX, h * 0.5f, 0f), new Vector3(t, h, size.z), mat, 0f, true);
+            Geo.Box(root, "Floor", origin + new Vector3(0f, 0.1f, 0f), new Vector3(size.x - 1f, 0.2f, size.z - 1f), Palette.ConcreteMat, 0f, false);
+
+            if (doorSouth)
+            {
+                Geo.Box(root, "DoorSouthGap", origin + new Vector3(0f, 1.5f, -halfZ + 0.02f), new Vector3(2.2f, 3f, 0.1f), Palette.DarkMetalMat, 0f, false);
+            }
+            if (doorNorth)
+            {
+                Geo.Box(root, "StepNorth", origin + new Vector3(0f, 0.15f, halfZ + 1.2f), new Vector3(3f, 0.3f, 2f), Palette.ConcreteMat, 0f, false);
+            }
+        }
+
+        private static void ContainerYard(Transform root)
+        {
+            Vector3 origin = new Vector3(24f, 0f, 30f);
+            Geo.Box(root, "YardPad", origin + new Vector3(0f, 0.07f, 0f), new Vector3(40f, 0.14f, 24f), Palette.ConcreteMat, 0f, false);
+            Container(root, origin + new Vector3(-14f, 0f, -6f), 0f, new Color(0.28f, 0.14f, 0.10f));
+            Container(root, origin + new Vector3(0f, 0f, -6f), 0f, new Color(0.14f, 0.19f, 0.24f));
+            Container(root, origin + new Vector3(14f, 0f, -6f), 0f, new Color(0.16f, 0.22f, 0.16f));
+            Container(root, origin + new Vector3(-7f, 2.8f, -6f), 0f, new Color(0.22f, 0.20f, 0.18f));
+            Container(root, origin + new Vector3(7f, 0f, 6f), 90f, new Color(0.24f, 0.22f, 0.12f));
+            Geo.Box(root, "YardCrate1", origin + new Vector3(-17f, 0.6f, 7f), new Vector3(1.8f, 1.2f, 1.8f), Palette.WoodMat, 12f, true);
+            Geo.Box(root, "YardCrate2", origin + new Vector3(-15f, 1.8f, 7.4f), new Vector3(1.2f, 0.9f, 1.2f), Palette.WoodMat, 33f, true);
+        }
+
+        private static void CarWrecks(Transform root)
+        {
+            CarWreck(root, new Vector3(-30f, 0f, 3.5f), 12f, CarRust);
+            CarWreck(root, new Vector3(-14f, 0f, -4f), 190f, CarBlue);
+            CarWreck(root, new Vector3(18f, 0f, 4.5f), 8f, CarGrey);
+            CarWreck(root, new Vector3(38f, 0f, -3f), 170f, CarRust);
+            CarWreck(root, new Vector3(3f, 0f, 32f), 78f, CarGrey);
+            CarWreck(root, new Vector3(-3f, 0f, -40f), 95f, CarRust);
+            CarWreck(root, new Vector3(-36f, 0f, -22f), 44f, CarBlue);
+            CarWreck(root, new Vector3(30f, 0f, -34f), 220f, CarRust);
+            CarWreck(root, new Vector3(-66f, 0f, 8f), 12f, CarGrey);
+            CarWreck(root, new Vector3(68f, 0f, 20f), 285f, CarBlue);
+            CarWreck(root, new Vector3(-24f, 0f, 62f), 190f, CarRust);
+        }
+
+        public static void CarWreck(Transform root, Vector3 pos, float rotY, Color color)
+        {
+            Material body = Mat.Solid(color, 0.15f, 0.25f);
+            GameObject car = Geo.Empty(root, "CarWreck", pos);
+            car.transform.rotation = Quaternion.Euler(0f, rotY, 0f);
+            Geo.Box(car.transform, "Body", new Vector3(0f, 0.85f, 0f), new Vector3(4.4f, 0.9f, 2f), body, 0f, true);
+            Geo.Box(car.transform, "Cabin", new Vector3(-0.25f, 1.55f, 0f), new Vector3(2.2f, 0.8f, 1.85f), Palette.DarkMetalMat, 0f, true);
+            Geo.Box(car.transform, "Glass", new Vector3(-0.25f, 1.6f, 0f), new Vector3(2.24f, 0.55f, 1.5f), Mat.Transparent(new Color(0.05f, 0.08f, 0.09f, 0.7f), false), 0f, false);
+            for (int x = -1; x <= 1; x += 2)
+            {
+                for (int z = -1; z <= 1; z += 2)
+                {
+                    GameObject wheel = Geo.Cylinder(car.transform, "Wheel", new Vector3(x * 1.45f, 0.45f, z * 1.05f), 0.45f, 0.32f, Palette.DarkMetalMat, false);
+                    wheel.transform.localRotation = Quaternion.Euler(0f, 0f, 90f);
+                }
+            }
+            Geo.Box(car.transform, "RustPatch", new Vector3(1.2f, 1.31f, 0f), new Vector3(1.4f, 0.02f, 1.5f), Palette.RustMat, 0f, false);
+            World.AddObstacle(pos, 2.8f);
+        }
+
+        public static void Container(Transform root, Vector3 pos, float rotY, Color color)
+        {
+            Material mat = Mat.Solid(color, 0.25f, 0.35f);
+            GameObject c = Geo.Empty(root, "Container", pos);
+            c.transform.rotation = Quaternion.Euler(0f, rotY, 0f);
+            Geo.Box(c.transform, "Body", new Vector3(0f, 1.45f, 0f), new Vector3(12f, 2.7f, 2.6f), mat, 0f, true);
+            for (int i = -5; i <= 5; i++)
+            {
+                Geo.Box(c.transform, "Rib", new Vector3(i * 1.1f, 1.45f, 1.32f), new Vector3(0.18f, 2.6f, 0.1f), Palette.DarkMetalMat, 0f, false);
+            }
+            Geo.Box(c.transform, "DoorLine", new Vector3(5.9f, 1.45f, 0f), new Vector3(0.1f, 2.5f, 2.4f), Palette.DarkMetalMat, 0f, false);
+            World.AddObstacle(pos, 6.4f);
+        }
+
+        private static void BarrelField(Transform root)
+        {
+            Vector3[] positions =
+            {
+                new Vector3(-40f, 0f, -12f), new Vector3(-38.6f, 0f, -13.2f), new Vector3(-41.4f, 0f, -13.4f),
+                new Vector3(22f, 0f, -14f), new Vector3(23.4f, 0f, -13f),
+                new Vector3(-20f, 0f, 18f), new Vector3(-18.8f, 0f, 19.4f),
+                new Vector3(44f, 0f, 12f), new Vector3(45.2f, 0f, 13f),
+                new Vector3(6f, 0f, -18f), new Vector3(7.2f, 0f, -19.2f),
+                new Vector3(-72f, 0f, 34f), new Vector3(-70.5f, 0f, 35f),
+                new Vector3(74f, 0f, -30f), new Vector3(75.4f, 0f, -31f)
             };
-
-            for (int i = 0; i < spots.Length; i++)
+            for (int i = 0; i < positions.Length; i++)
             {
-                GameObject car = new GameObject("Car");
-                car.transform.SetParent(_root, false);
-                car.transform.position = spots[i];
-                car.transform.localRotation = Quaternion.Euler(0f, _rng.Range(0f, 360f), 0f);
-
-                Material m = i % 2 == 0 ? body : rusted;
-                Part.Create(car.transform, "Body", new Vector3(0f, 0.65f, 0f), new Vector3(2.1f, 0.9f, 4.4f), m);
-                Part.Create(car.transform, "Cabin", new Vector3(0f, 1.35f, -0.2f), new Vector3(1.9f, 0.8f, 2.2f), m);
-                for (int w = 0; w < 4; w++)
-                {
-                    float x = w % 2 == 0 ? -1.05f : 1.05f;
-                    float z = w < 2 ? -1.4f : 1.4f;
-                    Part.Create(car.transform, "Wheel", new Vector3(x, 0.4f, z), new Vector3(0.2f, 0.8f, 0.8f), tire);
-                }
-
-                AddObstacle(spots[i], 2.2f);
+                Barrel(root, positions[i], i % 5 == 0);
             }
         }
 
-        private void BuildDebris()
+        public static void Barrel(Transform root, Vector3 pos, bool burning)
         {
-            Material barrel = MaterialCache.Get("barrel", new Color(0.36f, 0.3f, 0.1f), 0.4f, 0.4f);
-            Material drum = MaterialCache.Get("drum", new Color(0.22f, 0.28f, 0.3f), 0.4f, 0.4f);
-            Material crate = MaterialCache.Get("crate_world", new Color(0.3f, 0.24f, 0.15f), 0.1f, 0.3f);
-            Material concrete = MaterialCache.Get("concrete", new Color(0.3f, 0.3f, 0.29f), 0f, 0.2f);
-
-            for (int i = 0; i < 46; i++)
+            Color c = burning ? new Color(0.20f, 0.13f, 0.09f) : (Random.value > 0.5f ? new Color(0.28f, 0.16f, 0.10f) : new Color(0.18f, 0.22f, 0.20f));
+            Geo.Cylinder(root, burning ? "BurningBarrel" : "Barrel", pos + Vector3.up * 0.55f, 0.42f, 1.1f, Mat.Solid(c, 0.2f, 0.35f), true);
+            Geo.Cylinder(root, "BarrelRim", pos + Vector3.up * 1.06f, 0.44f, 0.08f, Palette.RustMat, false);
+            if (burning)
             {
-                Vector3 p = new Vector3(_rng.Range(-88f, 88f), 0f, _rng.Range(-88f, 88f));
-                if (Mathf.Abs(p.x) < 10f || Mathf.Abs(p.z) < 10f) continue;
-
-                int kind = _rng.RangeInt(0, 4);
-                if (kind == 0)
-                {
-                    Part.Create(_root, "Barrel", new Vector3(p.x, 0.55f, p.z), new Vector3(0.8f, 1.1f, 0.8f), barrel, Quaternion.Euler(0f, _rng.Range(0f, 90f), 0f));
-                    AddObstacle(p, 0.5f);
-                }
-                else if (kind == 1)
-                {
-                    Part.Create(_root, "Drum", new Vector3(p.x, 0.5f, p.z), new Vector3(1f, 1f, 1f), drum, Quaternion.Euler(0f, _rng.Range(0f, 90f), 90f));
-                    AddObstacle(p, 0.7f);
-                }
-                else if (kind == 2)
-                {
-                    float s = _rng.Range(0.8f, 1.6f);
-                    Part.Create(_root, "Crate", new Vector3(p.x, s * 0.5f, p.z), Vector3.one * s, crate, Quaternion.Euler(0f, _rng.Range(0f, 360f), 0f));
-                    AddObstacle(p, s * 0.7f);
-                }
-                else
-                {
-                    float s = _rng.Range(1.2f, 3.2f);
-                    Part.Create(_root, "Block", new Vector3(p.x, 0.35f, p.z), new Vector3(s, 0.7f, s * 0.7f), concrete, Quaternion.Euler(0f, _rng.Range(0f, 360f), 0f));
-                    AddObstacle(p, s * 0.6f);
-                }
+                GameObject flame = Geo.Box(root, "Flame", pos + Vector3.up * 1.35f, new Vector3(0.55f, 0.7f, 0.55f), Mat.Emissive(new Color(1f, 0.35f, 0.08f), 3.5f), 0f, false);
+                flame.transform.rotation = Quaternion.Euler(0f, 45f, 0f);
+                LightingSetup.Point(root, "BarrelLight", pos + Vector3.up * 2f, new Color(1f, 0.45f, 0.12f), 3.2f, 12f, true, pos.x);
             }
         }
 
-        private void BuildLamps()
+        private static void Debris(Transform root)
         {
-            Material pole = MaterialCache.Get("pole", new Color(0.18f, 0.18f, 0.19f), 0.6f, 0.4f);
-            LightingSetup lighting = GetComponent<LightingSetup>();
-
-            Vector3[] spots =
-            {
-                new Vector3(8f, 0f, 14f), new Vector3(-8f, 0f, -18f), new Vector3(30f, 0f, 30f),
-                new Vector3(-40f, 0f, 10f), new Vector3(60f, 0f, -20f), new Vector3(-20f, 0f, 60f),
-                new Vector3(20f, 0f, -40f), new Vector3(-60f, 0f, -20f)
-            };
-
-            for (int i = 0; i < spots.Length; i++)
-            {
-                Part.Create(_root, "Pole", spots[i] + new Vector3(0f, 3.2f, 0f), new Vector3(0.22f, 6.4f, 0.22f), pole);
-                GameObject lamp = new GameObject("Lamp");
-                lamp.transform.SetParent(_root, false);
-                lamp.transform.position = spots[i] + new Vector3(0f, 6.4f, 0f);
-                Light light = lamp.AddComponent<Light>();
-                light.type = LightType.Point;
-                light.range = 16f;
-                light.intensity = 2.2f;
-                light.color = new Color(1f, 0.82f, 0.55f);
-                light.shadows = LightShadows.Soft;
-                if (lighting != null) lighting.RegisterFlicker(light);
-            }
+            Geo.Box(root, "Pallet1", new Vector3(-34f, 0.1f, 24f), new Vector3(1.8f, 0.2f, 1.2f), Palette.WoodMat, 22f, true);
+            Geo.Box(root, "Pallet2", new Vector3(-33f, 0.4f, 24.4f), new Vector3(1.8f, 0.2f, 1.2f), Palette.WoodMat, 40f, true);
+            Geo.Box(root, "Crate1", new Vector3(-45f, 0.5f, -40f), new Vector3(1.2f, 1f, 1.2f), Palette.WoodMat, 10f, true);
+            Geo.Box(root, "Crate2", new Vector3(48f, 0.5f, 26f), new Vector3(1.4f, 1f, 1.4f), Palette.WoodMat, 35f, true);
+            Geo.Cylinder(root, "Pipe1", new Vector3(20f, 0.3f, 44f), 0.35f, 7f, Palette.RustMat, true).transform.rotation = Quaternion.Euler(90f, 20f, 0f);
+            Geo.Cylinder(root, "Pipe2", new Vector3(-50f, 0.3f, -20f), 0.35f, 5f, Palette.RustMat, true).transform.rotation = Quaternion.Euler(90f, 60f, 0f);
+            Geo.Cylinder(root, "Tire1", new Vector3(-8f, 0.35f, 50f), 0.55f, 0.35f, Palette.DarkMetalMat, true);
+            Geo.Cylinder(root, "Tire2", new Vector3(-9f, 0.35f, 51f), 0.55f, 0.35f, Palette.DarkMetalMat, true);
+            Geo.Box(root, "Rubble1", new Vector3(84f, 0.3f, -70f), new Vector3(4f, 0.6f, 3f), Palette.ConcreteMat, 15f, true);
+            Geo.Box(root, "Rubble2", new Vector3(-80f, 0.4f, -80f), new Vector3(5f, 0.8f, 3.5f), Palette.ConcreteMat, 40f, true);
         }
 
-        private void AddObstacle(Vector3 center, float radius)
+        private static void TruckPad(Transform root)
         {
-            WorldObstacles.Add(center, radius);
+            World.TruckPosition = new Vector3(0f, 0f, 6f);
+            World.TruckZoneCenter = new V2(0f, 6f);
+            World.TruckZoneRadius = 6.5f;
+            Geo.Box(root, "TruckPad", new Vector3(0f, 0.09f, 6f), new Vector3(22f, 0.18f, 16f), Palette.ConcreteMat, 0f, false);
+            Geo.Box(root, "TruckPadStripe", new Vector3(0f, 0.19f, 13.6f), new Vector3(22f, 0.02f, 0.5f), Mat.Emissive(new Color(0.9f, 0.75f, 0.2f), 1f), 0f, false);
+        }
+
+        private static void BuildSpawnPoints()
+        {
+            for (int i = 0; i < 28; i++)
+            {
+                float angle = i * (360f / 28f) + 7f;
+                float radius = 82f + (i % 3) * 4f;
+                Vector3 p = new Vector3(Mathf.Cos(angle * Mathf.Deg2Rad) * radius, 0f, Mathf.Sin(angle * Mathf.Deg2Rad) * radius);
+                AddSpawnIfFree(p);
+            }
+            AddSpawnIfFree(new Vector3(-30f, 0f, -30f));
+            AddSpawnIfFree(new Vector3(30f, 0f, -20f));
+            AddSpawnIfFree(new Vector3(-30f, 0f, 30f));
+            AddSpawnIfFree(new Vector3(30f, 0f, 22f));
+            AddSpawnIfFree(new Vector3(-80f, 0f, -60f));
+            AddSpawnIfFree(new Vector3(80f, 0f, -20f));
+            AddSpawnIfFree(new Vector3(0f, 0f, -70f));
+            AddSpawnIfFree(new Vector3(0f, 0f, 60f));
+        }
+
+        private static void AddSpawnIfFree(Vector3 p)
+        {
+            if (!World.InsidePlayable(p)) return;
+            for (int i = 0; i < World.Obstacles.Count; i++)
+            {
+                Obstacle o = World.Obstacles[i];
+                if (V2.Distance(new V2(p.x, p.z), o.Center) < o.Radius + 2.5f) return;
+            }
+            World.SpawnPoints.Add(p);
+        }
+
+        private static void BuildLootSpots()
+        {
+            World.LootSpots.Add(new Vector3(-58f, 0f, -44f));
+            World.LootSpots.Add(new Vector3(-48f, 0f, -60f));
+            World.LootSpots.Add(new Vector3(52f, 0f, -48f));
+            World.LootSpots.Add(new Vector3(60f, 0f, -68f));
+            World.LootSpots.Add(new Vector3(-48f, 0f, 58f));
+            World.LootSpots.Add(new Vector3(-62f, 0f, 46f));
+            World.LootSpots.Add(new Vector3(52f, 0f, 54f));
+            World.LootSpots.Add(new Vector3(66f, 0f, 44f));
+            World.LootSpots.Add(new Vector3(22f, 0f, 30f));
+            World.LootSpots.Add(new Vector3(-24f, 0f, 14f));
+            World.LootSpots.Add(new Vector3(14f, 0f, -22f));
+            World.LootSpots.Add(new Vector3(-18f, 0f, -52f));
         }
     }
 }
