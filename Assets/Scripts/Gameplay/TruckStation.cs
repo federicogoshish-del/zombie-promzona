@@ -1,95 +1,112 @@
 using UnityEngine;
-using ZombieCore;
 
 namespace ZombieGame
 {
-    /// <summary>Грузовик в центре карты: безопасная зона и точка прокачки.</summary>
+    /// <summary>Грузовик в центре: безопасная зона и стол прокачки.</summary>
     public sealed class TruckStation : MonoBehaviour
     {
-        public const float SafeRadius = 15.5f;
-        public const float ShopRadius = 5.5f;
+        public static TruckStation I;
 
-        private Transform _truck;
-        private Transform _crate;
-        private RunSession _session;
+        public float InteractRadius = 5.6f;
+        public Transform Marker;
 
-        public static TruckStation Create(Vector3 position, RunSession session)
+        public static TruckStation Build(Transform parent, Vector3 position)
         {
             GameObject go = new GameObject("TruckStation");
+            go.transform.SetParent(parent, false);
             go.transform.position = position;
             TruckStation station = go.AddComponent<TruckStation>();
-            station._session = session;
-            station.Build();
+            station.Construct();
             return station;
         }
 
-        private void Build()
+        private void Construct()
         {
-            Material body = MaterialCache.Get("truck_body", new Color(0.16f, 0.2f, 0.22f), 0.4f, 0.5f);
-            Material cabin = MaterialCache.Get("truck_cabin", new Color(0.11f, 0.13f, 0.15f), 0.25f, 0.6f);
-            Material tire = MaterialCache.Get("tire", new Color(0.04f, 0.04f, 0.045f), 0.05f, 0.3f);
+            I = this;
+            Material hull = Mat.Solid(new Color(0.16f, 0.22f, 0.18f), 0.25f, 0.35f);
+            Material hullDark = Mat.Solid(new Color(0.10f, 0.13f, 0.11f), 0.2f, 0.3f);
+            Material glass = Mat.Transparent(new Color(0.08f, 0.12f, 0.14f, 0.8f), false);
+            Material chrome = Mat.Solid(new Color(0.45f, 0.47f, 0.46f), 0.6f, 0.7f);
+            Transform t = transform;
 
-            GameObject truck = new GameObject("Truck");
-            truck.transform.SetParent(transform, false);
-            _truck = truck.transform;
+            Geo.Box(t, "Chassis", new Vector3(0f, 0.95f, 0f), new Vector3(10.5f, 0.7f, 3.4f), hullDark, 0f, true);
+            Geo.Box(t, "CargoBed", new Vector3(1.2f, 1.9f, 0f), new Vector3(6.4f, 2.6f, 3.5f), hull, 0f, true);
+            Geo.Box(t, "BedFloor", new Vector3(1.2f, 0.72f, 0f), new Vector3(6.2f, 0.2f, 3.2f), Palette.WoodMat, 0f, false);
+            Geo.Box(t, "Cab", new Vector3(-3.7f, 2.1f, 0f), new Vector3(3.1f, 2.5f, 3.3f), hull, 0f, true);
+            Geo.Box(t, "Windshield", new Vector3(-5.26f, 2.55f, 0f), new Vector3(0.08f, 1.05f, 2.7f), glass, 0f, false);
+            Geo.Box(t, "SideWindow", new Vector3(-3.4f, 2.55f, 1.68f), new Vector3(1.8f, 0.9f, 0.06f), glass, 0f, false);
+            Geo.Box(t, "SideWindowB", new Vector3(-3.4f, 2.55f, -1.68f), new Vector3(1.8f, 0.9f, 0.06f), glass, 0f, false);
+            Geo.Box(t, "Bumper", new Vector3(-5.4f, 0.75f, 0f), new Vector3(0.4f, 0.5f, 3.2f), chrome, 0f, true);
+            Geo.Box(t, "CargoDoor", new Vector3(4.5f, 1.9f, 0f), new Vector3(0.18f, 2.5f, 3.3f), hullDark, 0f, false);
+            Geo.Box(t, "BedRib1", new Vector3(0f, 1.9f, 1.78f), new Vector3(6.4f, 2.5f, 0.12f), hullDark, 0f, false);
+            Geo.Box(t, "BedRib2", new Vector3(0f, 1.9f, -1.78f), new Vector3(6.4f, 2.5f, 0.12f), hullDark, 0f, false);
 
-            Part.Create(truck.transform, "Bed", new Vector3(0f, 1.05f, -1.6f), new Vector3(2.7f, 1.6f, 5.2f), body);
-            Part.Create(truck.transform, "Cab", new Vector3(0f, 1.5f, 2.2f), new Vector3(2.5f, 2.2f, 2.1f), cabin);
-            Part.Create(truck.transform, "Glass", new Vector3(0f, 1.95f, 3.26f), new Vector3(2.2f, 0.8f, 0.05f), MaterialCache.Glass);
-            Part.Create(truck.transform, "Bumper", new Vector3(0f, 0.6f, 3.45f), new Vector3(2.6f, 0.35f, 0.3f), tire);
-
-            for (int i = 0; i < 4; i++)
+            for (int i = 0; i < 2; i++)
             {
-                float x = i % 2 == 0 ? -1.42f : 1.42f;
-                float z = i < 2 ? -2.9f : 2.2f;
-                GameObject wheel = Part.Create(truck.transform, "Wheel", new Vector3(x, 0.62f, z), new Vector3(0.62f, 1.24f, 1.24f), tire);
-                wheel.transform.localRotation = Quaternion.Euler(0f, 0f, 0f);
+                float z = i == 0 ? 1.5f : -1.5f;
+                GameObject wheel1 = Geo.Cylinder(t, "Wheel", new Vector3(-3.9f, 0.65f, z), 0.65f, 0.45f, Palette.DarkMetalMat, false);
+                wheel1.transform.localRotation = Quaternion.Euler(90f, 0f, 0f);
+                GameObject wheel2 = Geo.Cylinder(t, "Wheel", new Vector3(0.8f, 0.65f, z), 0.65f, 0.45f, Palette.DarkMetalMat, false);
+                wheel2.transform.localRotation = Quaternion.Euler(90f, 0f, 0f);
+                GameObject wheel3 = Geo.Cylinder(t, "Wheel", new Vector3(3.1f, 0.65f, z), 0.65f, 0.45f, Palette.DarkMetalMat, false);
+                wheel3.transform.localRotation = Quaternion.Euler(90f, 0f, 0f);
+                Geo.Cylinder(t, "Hub", new Vector3(-3.9f, 0.65f, z * 1.03f), 0.26f, 0.5f, chrome, false).transform.localRotation = Quaternion.Euler(90f, 0f, 0f);
+                Geo.Cylinder(t, "Hub", new Vector3(0.8f, 0.65f, z * 1.03f), 0.26f, 0.5f, chrome, false).transform.localRotation = Quaternion.Euler(90f, 0f, 0f);
+                Geo.Cylinder(t, "Hub", new Vector3(3.1f, 0.65f, z * 1.03f), 0.26f, 0.5f, chrome, false).transform.localRotation = Quaternion.Euler(90f, 0f, 0f);
             }
 
-            Material paint = MaterialCache.Get("truck_paint", new Color(0.68f, 0.24f, 0.12f), 0.15f, 0.4f);
-            Part.Create(truck.transform, "Stripe", new Vector3(0f, 1.05f, -1.6f), new Vector3(2.75f, 0.18f, 5.22f), paint);
+            for (int s = -1; s <= 1; s += 2)
+            {
+                Geo.Box(t, "Headlight", new Vector3(-5.48f, 1.45f, s * 1.05f), new Vector3(0.16f, 0.35f, 0.5f), Mat.Emissive(new Color(1f, 0.94f, 0.75f), 3f), 0f, false);
+            }
+            Geo.Box(t, "Grille", new Vector3(-5.45f, 1.9f, 0f), new Vector3(0.12f, 0.55f, 1.6f), chrome, 0f, false);
 
-            _crate = new GameObject("ShopCrate").transform;
-            _crate.SetParent(transform, false);
-            _crate.position = transform.position + new Vector3(-3.2f, 0f, 2.4f);
-            Part.Create(_crate, "Box", new Vector3(0f, 0.55f, 0f), new Vector3(1.4f, 1.1f, 1.1f), MaterialCache.Get("crate", new Color(0.32f, 0.26f, 0.14f), 0.1f, 0.5f));
-            Part.Create(_crate, "Light", new Vector3(0f, 1.2f, 0f), new Vector3(0.35f, 0.35f, 0.35f), MaterialCache.Emissive);
+            GameObject lightGo = Geo.Empty(t, "HeadlightBeam", new Vector3(-5.8f, 1.4f, 0f));
+            Light beam = lightGo.AddComponent<Light>();
+            beam.type = LightType.Spot;
+            beam.color = new Color(1f, 0.9f, 0.7f);
+            beam.intensity = 6f;
+            beam.range = 34f;
+            beam.spotAngle = 62f;
+            beam.innerSpotAngle = 34f;
+            beam.shadows = LightShadows.None;
+            lightGo.transform.localRotation = Quaternion.Euler(8f, -90f, 0f);
 
-            GameObject lamp = new GameObject("ShopLight");
-            lamp.transform.SetParent(transform, false);
-            lamp.transform.position = transform.position + new Vector3(-3.2f, 2.5f, 2.4f);
-            Light light = lamp.AddComponent<Light>();
-            light.type = LightType.Point;
-            light.range = 8f;
-            light.intensity = 2.4f;
-            light.color = new Color(1f, 0.78f, 0.45f);
+            Geo.Box(t, "CrateInBed", new Vector3(2.6f, 1.55f, 0.6f), new Vector3(1.3f, 1.2f, 1.2f), Palette.WoodMat, 18f, false);
+            Geo.Box(t, "CrateInBed2", new Vector3(1.2f, 1.35f, -0.9f), new Vector3(1f, 0.9f, 1f), Palette.WoodMat, 42f, false);
+            Geo.Cylinder(t, "FuelDrum", new Vector3(3.6f, 1.35f, -1.05f), 0.45f, 1.1f, Palette.RustMat, false);
+
+            GameObject markerGo = GameObject.CreatePrimitive(PrimitiveType.Cylinder);
+            markerGo.name = "UpgradeMarker";
+            markerGo.transform.SetParent(t, false);
+            markerGo.transform.localPosition = new Vector3(1.2f, 1.15f, 0f);
+            markerGo.transform.localScale = new Vector3(1.7f, 0.04f, 1.7f);
+            Geo.RemoveColliders(markerGo);
+            markerGo.GetComponent<Renderer>().sharedMaterial = Mat.Emissive(new Color(1f, 0.72f, 0.2f), 2.4f);
+            Marker = markerGo.transform;
+
+            Geo.Box(t, "BedRamp", new Vector3(4.9f, 0.55f, 0f), new Vector3(0.9f, 0.12f, 2.8f), Palette.MetalMat, 0f, false);
         }
 
-        public bool InSafeZone(Vector3 position)
+        private void Update()
         {
-            Vector2 a = new Vector2(position.x, position.z);
-            Vector2 b = new Vector2(transform.position.x, transform.position.z);
-            return Vector2.Distance(a, b) <= SafeRadius;
+            if (Marker != null)
+            {
+                Marker.localPosition = new Vector3(1.2f, 1.15f + Mathf.Sin(Time.time * 2.4f) * 0.06f, 0f);
+                Marker.Rotate(0f, 45f * Time.deltaTime, 0f, Space.Self);
+            }
         }
 
-        public bool InShopRange(Vector3 position)
+        public bool PlayerInRange
         {
-            if (_crate == null) return false;
-            Vector2 a = new Vector2(position.x, position.z);
-            Vector2 b = new Vector2(_crate.position.x, _crate.position.z);
-            return Vector2.Distance(a, b) <= ShopRadius;
-        }
-
-        public Vector3 ShopPosition
-        {
-            get { return _crate == null ? transform.position : _crate.position; }
-        }
-
-        public float Distance(Vector3 position)
-        {
-            Vector2 a = new Vector2(position.x, position.z);
-            Vector2 b = new Vector2(transform.position.x, transform.position.z);
-            return Vector2.Distance(a, b);
+            get
+            {
+                PlayerPawn p = PlayerPawn.I;
+                if (p == null) return false;
+                Vector3 d = p.transform.position - transform.position;
+                d.y = 0f;
+                return d.magnitude <= InteractRadius;
+            }
         }
     }
 }
