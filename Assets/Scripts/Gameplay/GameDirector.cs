@@ -1,310 +1,533 @@
-using System.Collections;
 using System.Collections.Generic;
 using UnityEngine;
 using ZombieCore;
+using ZombieUI;
 
 namespace ZombieGame
 {
-    /// <summary>Волны, спавн, жижа, смерть, победа, тряска.</summary>
+    /// <summary>Главный цикл: волны, спавн, жижа, прокачка, пауза, смерть и победа.</summary>
     public sealed class GameDirector : MonoBehaviour
     {
-        public const float SpawnMinDistance = 24f;
-        public const float SpawnMaxDistance = 62f;
+        public static GameDirector I;
 
-        private RunSession _session;
-        private WorldBuilder _world;
-        private GameObject _player;
-        private PlayerPawn _pawn;
-        private CombatSystem _combat;
-        private BloodSystem _blood;
-        private TruckStation _truck;
-        private Hud _hud;
-        private AudioSynth _audio;
-        private Rng _rng;
-        private CameraRig _rig;
+        private enum Phase
+        {
+            Prep,
+            Fighting,
+            Intermission,
+            Done
+        }
 
-        private readonly List<EnemyAgent> _alive = new List<EnemyAgent>(64);
-        private readonly Dictionary<EnemyKind, int> _pending = new Dictionary<EnemyKind, int>();
+        public Hud Hud;
+        public PlayerProgress Progress;
+        public SludgeField Sludge;
+        public RunSession Run;
+        public WaveDirector Waves;
+        public DifficultyProfile Difficulty;
+        public float EnemySpeedScale = 1f;
 
+        public bool Paused { get; private set; }
+        public bool UpgradeOpen { get; private set; }
+
+        private PlayerPawn _player;
+        private Transform _pickupRoot;
+        private Phase _phase = Phase.Prep;
+        private float _stateTimer;
         private float _spawnTimer;
-        private float _splashSoundDelay;
-        private bool _intermissionShown;
-        private bool _endShown;
-        private float _growlTimer;
+        private float _sludgeTick;
+        private int _upgradeTokens = 1;
+        private bool _initialised;
+        private Queue<EnemyKind> _spawnQueue = new Queue<EnemyKind>();
+        private Rng _rng = new Rng(20261212);
+        private List<UpgradeOption> _options;
 
-        public RunSession Session
+        public static GameDirector Create(Transform parent, Hud hud, PlayerProgress progress, SludgeField sludge, DifficultyProfile difficulty)
         {
-            get { return _session; }
+            GameObject go = new GameObject("GameDirector");
+            go.transform.SetParent(parent, false);
+            GameDirector d = go.AddComponent<GameDirector>();
+            d.Hud = hud;
+            d.Progress = progress;
+            d.Sludge = sludge;
+            d.Difficulty = difficulty ?? DifficultyProfile.Default;
+            d._player = PlayerPawn.I;
+            d._pickupRoot = Geo.Empty(parent, "Pickups", Vector3.zero).transform;
+            d.Init();
+            return d;
         }
 
-        public int AliveCount
+        private void Init()
         {
-            get
-            {
-                for (int i = _alive.Count - 1; i >= 0; i--) if (_alive[i] == null || !_alive[i].IsAlive) _alive.RemoveAt(i);
-                return _alive.Count;
-            }
-        }
+            I = this;
+            Run = new RunSession();
+            Waves = new WaveDirector(Difficulty);
+            _upgradeTokens = 1;
+            _phase = Phase.Prep;
+            _stateTimer = 7f;
 
-        public void Init(RunSession session, WorldBuilder world, GameObject player, CombatSystem combat, BloodSystem blood, TruckStation truck, Hud hud, AudioSynth audio, Rng rng)
-        {
-            _session = session;
-            _world = world;
-            _player = player;
-            _pawn = player == null ? null : player.GetComponent<PlayerPawn>();
-            _combat = combat;
-            _blood = blood;
-            _truck = truck;
-            _hud = hud;
-            _audio = audio;
-            _rng = rng;
-            _rig = Camera.main == null ? null : Camera.main.GetComponent<CameraRig>();
-
-            HealthPool health = new HealthPool(120f, 40f);
-            _session.PlayerHealth = health;
-            _session.State = RunState.Intermission;
-            _session.IntermissionRemaining = 12f;
-            if (_hud != null) _hud.Bind(_session, _pawn, this);
-        }
-
-        public void BeginRun()
-        {
-            if (_session == null || _session.Waves.Started) return;
-            StartWave();
-        }
-
-        private void StartWave()
-        {
-            if (_session == null) return;
-            if (_session.State == RunState.Dead || _session.State == RunState.Victory) return;
-
-            int wave = _session.StartNextWave();
-            _intermissionShown = false;
-            _pending.Clear();
-
-            List<WaveComposition> list = _session.Waves.BuildWave(wave);
-            for (int i = 0; i < list.Count; i++)
-            {
-                _pending[list[i].Kind] = list[i].Count;
-            }
-
-            _spawnTimer = 0.4f;
-            _session.IntermissionRemaining = 0f;
-            if (_audio != null) _audio.Wave();
-            if (_hud != null) _hud.ShowAnnouncement("Волна " + wave, wave == _session.Waves.Profile.BossWave ? "Мясник уже идёт" : "");
-            if (_session.Waves.IsBossWave)
-            {
-                EnemyAgent.Spawn(EnemyKind.Boss, BossSpawnPoint(), _session.Waves.HealthMultiplier, 0f, this);
-            }
+            SpawnMapLoot();
+            Hud.SetModules(Progress.Modules.Slots);
+            Hud.ShowHint("WASD — бег, ЛКМ — огонь, Shift — рывок, R — перезарядка, E — подобрать", 7f);
+            Hud.ShowPrompt(string.Empty);
+            Hud.SetWave("ПОДГОТОВКА", "Врагов: 0 / 0");
+            _initialised = true;
         }
 
         private void Update()
         {
-            if (_session == null) return;
+            if (!_initialised || Run == null) return;
+
+            if (Run.IsOver)
+            {
+                Hud.CrosshairVisible = false;
+                UpdateHudOverlay();
+                if (Input.GetKeyDown(KeyCode.R) && Bootstrap.I != null) Bootstrap.I.RestartRun();
+                return;
+            }
+
+            if (Input.GetKeyDown(KeyCode.Escape))
+            {
+                if (UpgradeOpen) CloseUpgrades();
+                else TogglePause();
+            }
+
+            if (UpgradeOpen)
+            {
+                HandleUpgradeKeys();
+                UpdateHudOverlay();
+                return;
+            }
+
+            if (Paused)
+            {
+                Hud.CrosshairVisible = false;
+                UpdateHudOverlay();
+                if (Input.GetKeyDown(KeyCode.R) && Bootstrap.I != null) Bootstrap.I.RestartRun();
+                return;
+            }
+
+            Hud.CrosshairVisible = true;
             float dt = Time.deltaTime;
-            _session.Tick(dt);
+            Run.Tick(dt);
+            Sludge.Step(dt);
+            UpdateSludgeDamage(dt);
+            if (Run.IsOver) return;
 
-            if (_session.State == RunState.Playing)
+            switch (_phase)
             {
-                _session.Waves.Profile.GetType();
-                _world.SludgeStep(dt);
-                SpawnStep(dt);
-                CheckWaveCleared();
-                GrowStep(dt);
-            }
-            else if (_session.State == RunState.Intermission)
-            {
-                if (!_intermissionShown)
-                {
-                    _intermissionShown = true;
-                    if (_hud != null) _hud.ShowIntermission(_session.Upgrades.RollOffers(_rng, _session.Modules), _session.Modules);
-                }
-                if (_session.IntermissionRemaining <= 0f)
-                {
-                    _hud.CloseShop();
-                    StartWave();
-                }
+                case Phase.Prep:
+                    _stateTimer -= dt;
+                    Hud.ShowPrompt("Подготовка. Жижа сжимает карту. Волна через " + Mathf.CeilToInt(Mathf.Max(0f, _stateTimer)) + " с");
+                    if (_stateTimer <= 0f) StartNextWave();
+                    break;
+                case Phase.Fighting:
+                    UpdateSpawn(dt);
+                    CheckWaveCleared();
+                    break;
+                case Phase.Intermission:
+                    _stateTimer -= dt;
+                    Hud.ShowPrompt("К грузовику за прокачкой. Следующая волна через " + Mathf.CeilToInt(Mathf.Max(0f, _stateTimer)) + " с");
+                    if (_stateTimer <= 0f) StartNextWave();
+                    break;
             }
 
-            HandleEndStates();
-
-            if (_pawn != null && _pawn.Health != null)
-            {
-                if (_pawn.Health.IsDead && _session.State != RunState.Dead)
-                {
-                    _session.KillPlayer();
-                }
-            }
+            UpdateHudOverlay();
         }
 
-        private void SpawnStep(float dt)
+        private void StartNextWave()
         {
-            if (_session.Waves.Profile == null) return;
+            int wave = Waves.StartNextWave();
+            Run.SetWave(wave);
+            _phase = Phase.Fighting;
+            _spawnQueue.Clear();
+
+            List<WaveComposition> composition = Waves.BuildWave(wave);
+            EnemyKind bossKind = EnemyKind.Boss;
+            bool hasBoss = false;
+            for (int i = 0; i < composition.Count; i++)
+            {
+                if (composition[i].Kind == bossKind) hasBoss = true;
+            }
+            for (int i = 0; i < composition.Count; i++)
+            {
+                if (composition[i].Kind == bossKind) continue;
+                for (int c = 0; c < composition[i].Count; c++) _spawnQueue.Enqueue(composition[i].Kind);
+            }
+            if (hasBoss) _spawnQueue.Enqueue(bossKind);
+
+            _spawnTimer = 0.7f;
+            int initial = Mathf.Min(3, _spawnQueue.Count);
+            for (int i = 0; i < initial; i++) SpawnOne();
+
+            Sfx.Play2D(AudioSynth.WaveStart, 0.5f);
+            Hud.ShowHint("ВОЛНА " + wave + " / " + Difficulty.TotalWaves + ". Врагов: " + Waves.Quota, 3.2f);
+            if (wave == Difficulty.BossWave) Hud.ShowHint("ФИНАЛ: МЯСНИК ИДЁТ", 4f);
+        }
+
+        private void UpdateSpawn(float dt)
+        {
+            if (_spawnQueue.Count == 0) return;
             _spawnTimer -= dt;
             if (_spawnTimer > 0f) return;
+            if (EnemyAgent.Active.Count >= Waves.MaxAliveFor(Waves.Wave)) return;
 
-            int wave = _session.Waves.Wave;
-            _spawnTimer = _session.Waves.SpawnIntervalFor(wave);
-            int alive = AliveCount;
-            int maxAlive = _session.Waves.MaxAliveFor(wave);
-            if (alive >= maxAlive) return;
-
-            EnemyKind kind;
-            if (!PickPending(out kind)) return;
-
-            Vector3 point = SpawnPoint(_rng);
-            EnemyAgent.Spawn(kind, point, _session.Waves.HealthMultiplier, 0f, this);
+            EnemyKind kind = _spawnQueue.Dequeue();
+            SpawnOne(kind);
+            _spawnTimer = kind == EnemyKind.Boss ? 2.5f : Waves.SpawnIntervalFor(Waves.Wave);
         }
 
-        private bool PickPending(out EnemyKind kind)
+        private void SpawnOne()
         {
-            kind = EnemyKind.Walker;
-            int total = 0;
-            foreach (KeyValuePair<EnemyKind, int> pair in _pending) total += pair.Value;
-            if (total <= 0) return false;
+            if (_spawnQueue.Count == 0) return;
+            EnemyKind kind = _spawnQueue.Peek();
+            if (kind == EnemyKind.Boss) return;
+            _spawnQueue.Dequeue();
+            SpawnOne(kind);
+        }
 
-            int roll = _rng.RangeInt(0, total);
-            int cursor = 0;
-            foreach (KeyValuePair<EnemyKind, int> pair in _pending)
+        private void SpawnOne(EnemyKind kind)
+        {
+            EnemyDefinition def = EnemyCatalog.Scaled(kind, Waves.HealthMultiplier, Waves.DamageMultiplier, Waves.SpeedMultiplier);
+            Vector3 pos = PickSpawnPoint(kind == EnemyKind.Boss ? 34f : 26f);
+            EnemyAgent agent = EnemyAgent.Spawn(_pickupRoot.parent, def, pos);
+            if (kind == EnemyKind.Boss)
             {
-                cursor += pair.Value;
-                if (roll < cursor)
-                {
-                    kind = pair.Key;
-                    _pending[pair.Key] = pair.Value - 1;
-                    return true;
-                }
+                agent.transform.position = pos;
+                Hud.SetBoss(1f, true, "МЯСНИК");
+                Sfx.Play(AudioSynth.BossRoar, pos, 1f, 0.8f);
+                Hud.ShowHint("МЯСНИК ПРОСНУЛСЯ", 3f);
             }
-            return false;
-        }
-
-        private Vector3 SpawnPoint(Rng rng)
-        {
-            Vector3 playerPos = _player == null ? Vector3.zero : _player.transform.position;
-            float angle = rng.Range(0f, 360f);
-            float dist = rng.Range(SpawnMinDistance, SpawnMaxDistance);
-            Vector3 dir = new Vector3(Mathf.Cos(angle * Mathf.Deg2Rad), 0f, Mathf.Sin(angle * Mathf.Deg2Rad));
-            Vector3 p = playerPos + dir * dist;
-            float limit = 94f;
-            p.x = Mathf.Clamp(p.x, -limit, limit);
-            p.z = Mathf.Clamp(p.z, -limit, limit);
-            p.y = 0f;
-            if (Vector3.Distance(p, playerPos) < SpawnMinDistance * 0.7f)
+            else if (_rng.Chance(0.35f))
             {
-                p = playerPos - dir * dist;
-                p.x = Mathf.Clamp(p.x, -limit, limit);
-                p.z = Mathf.Clamp(p.z, -limit, limit);
-                p.y = 0f;
+                Sfx.Play(AudioSynth.Growl, pos, 0.35f, _rng.Range(0.7f, 1f));
             }
-            return p;
         }
 
-        private Vector3 BossSpawnPoint()
+        private Vector3 PickSpawnPoint(float minDistance)
         {
-            Vector3 playerPos = _player == null ? Vector3.zero : _player.transform.position;
-            Vector3 dir = (transform.position - playerPos);
-            dir.y = 0f;
-            if (dir.sqrMagnitude < 0.01f) dir = Vector3.forward;
-            return playerPos + dir.normalized * 38f + Vector3.up * 0f;
-        }
-
-        private void GrowStep(float dt)
-        {
-            _growlTimer -= dt;
-            if (_growlTimer > 0f) return;
-            _growlTimer = _rng.Range(1.6f, 4.2f);
-            if (_alive.Count == 0) return;
-            if (_audio != null && _rng.Chance(0.5f))
+            if (World.SpawnPoints.Count == 0) return new Vector3(0f, 0.2f, -40f);
+            Vector3 playerPos = _player != null ? _player.transform.position : Vector3.zero;
+            for (int attempt = 0; attempt < 24; attempt++)
             {
-                EnemyAgent pick = _alive[_rng.RangeInt(0, _alive.Count)];
-                if (pick != null) _audio.Growl(pick.transform.position);
+                Vector3 candidate = World.SpawnPoints[_rng.RangeInt(0, World.SpawnPoints.Count)];
+                candidate.y = 0.2f;
+                if (Vector3.Distance(candidate, playerPos) >= minDistance) return candidate;
             }
+            Vector3 fallback = World.SpawnPoints[_rng.RangeInt(0, World.SpawnPoints.Count)];
+            fallback.y = 0.2f;
+            return fallback;
         }
 
         private void CheckWaveCleared()
         {
-            if (!_session.Waves.WaveCleared) return;
-            if (AliveCount > 0) return;
-            if (_session.State != RunState.Playing) return;
+            if (_spawnQueue.Count > 0) return;
+            if (EnemyAgent.Active.Count > 0) return;
+            if (!Waves.WaveCleared) return;
 
-            _session.ClearWave();
-            if (_session.State == RunState.Victory)
+            if (Waves.RunComplete)
             {
-                ShowEnd(true);
+                Win();
+                return;
             }
-            else
+
+            _phase = Phase.Intermission;
+            _stateTimer = Difficulty.IntermissionSeconds;
+            _upgradeTokens++;
+            Run.AddBonus(100 * Waves.Wave);
+            Hud.SetBoss(0f, false, string.Empty);
+            Sfx.Play2D(AudioSynth.Upgrade, 0.55f);
+            Hud.ShowHint("Волна " + Waves.Wave + " зачищена. Забери прокачку в грузовике", 4.5f);
+            if (PlayerPawn.I != null) PlayerPawn.I.RefillAmmo();
+        }
+
+        private void UpdateSludgeDamage(float dt)
+        {
+            if (_player == null || _player.Dead) return;
+            Vector3 p = _player.transform.position;
+            V2 point = new V2(p.x, p.z);
+            bool inside = Sludge.IsInside(point) && !World.TruckSafe.Contains(point);
+            if (!inside)
             {
-                _intermissionShown = false;
-                if (_hud != null) _hud.ShowAnnouncement("Волна зачищена", "Прокачка у грузовика");
+                _sludgeTick = 0f;
+                return;
             }
-        }
 
-        private void HandleEndStates()
-        {
-            if (_endShown) return;
-            if (_session.State == RunState.Dead)
+            _player.TakeDamage(Sludge.DamagePerSecond * dt, DamageType.Sludge, true, false);
+            _sludgeTick += dt;
+            if (_sludgeTick >= 0.8f)
             {
-                ShowEnd(false);
-                if (_rig != null) _rig.Shake(1f);
+                _sludgeTick = 0f;
+                Hud.FlashDamage(0.4f);
+                if (CameraRig.I != null) CameraRig.I.AddShake(0.2f);
+                Sfx.Play(AudioSynth.Sludge, p, 0.45f, 1.1f);
             }
         }
 
-        private void ShowEnd(bool victory)
+        private void UpdateHudOverlay()
         {
-            _endShown = true;
-            if (_hud != null) _hud.ShowEnd(victory, _session);
-            if (_player != null)
+            if (Hud == null || _player == null) return;
+            HealthPool h = _player.Health;
+            Hud.SetVitals(h.Health01, h.Armor01,
+                "ЗДОРОВЬЕ " + Mathf.CeilToInt(h.Health) + " / " + Mathf.CeilToInt(h.MaxHealth),
+                "БРОНЯ " + Mathf.CeilToInt(h.Armor) + " / " + Mathf.CeilToInt(h.MaxArmor));
+
+            WeaponRuntime weapon = _player.Weapons.ActiveWeapon;
+            Hud.SetWeapon(weapon.Definition.Name, weapon.Magazine + " / " + weapon.Reserve, weapon.ReloadProgress01, _player.DashCooldown01);
+
+            if (Waves != null && Waves.Started)
             {
-                PlayerPawn pawn = _player.GetComponent<PlayerPawn>();
-                if (pawn != null) pawn.enabled = true;
+                Hud.SetWave("ВОЛНА " + Waves.Wave + " / " + Difficulty.TotalWaves, "Врагов: " + Waves.Kills + " / " + Waves.Quota);
+            }
+
+            Vector3 p = _player.transform.position;
+            V2 point = new V2(p.x, p.z);
+            bool inside = _player != null && Sludge.IsInside(point) && !World.TruckSafe.Contains(point);
+            Hud.SetSludge(Sludge.SecondsRemaining, Sludge.Progress01, inside);
+
+            Hud.SetModules(Progress.Modules.Slots);
+            UpdateBossBar();
+            UpdatePrompt();
+        }
+
+        private void UpdateBossBar()
+        {
+            EnemyAgent boss = null;
+            for (int i = 0; i < EnemyAgent.Active.Count; i++)
+            {
+                if (EnemyAgent.Active[i].IsBoss && !EnemyAgent.Active[i].IsDead) boss = EnemyAgent.Active[i];
+            }
+            if (boss == null)
+            {
+                Hud.SetBoss(0f, false, string.Empty);
+                return;
+            }
+            Hud.SetBoss(boss.Health.Health01, true, boss.Definition.DisplayName);
+        }
+
+        private void UpdatePrompt()
+        {
+            if (UpgradeOpen) return;
+            PickupItem near = FindNearestPickup(Progress.PickupRange + 1.2f);
+            if (near != null)
+            {
+                Hud.ShowPrompt(near.PromptText());
+                return;
+            }
+            if (TruckStation.I != null && TruckStation.I.PlayerInRange)
+            {
+                Hud.ShowPrompt(_upgradeTokens > 0 ? "E — прокачка (" + _upgradeTokens + ")" : "Прокачка: зачисти волну");
+                return;
+            }
+            if (_phase == Phase.Prep || _phase == Phase.Intermission) return;
+            Hud.ShowPrompt(string.Empty);
+        }
+
+        private PickupItem FindNearestPickup(float range)
+        {
+            PickupItem best = null;
+            float bestDist = range;
+            for (int i = 0; i < PickupItem.All.Count; i++)
+            {
+                PickupItem item = PickupItem.All[i];
+                if (item == null) continue;
+                float d = Vector3.Distance(item.transform.position, _player.transform.position);
+                if (d < bestDist)
+                {
+                    bestDist = d;
+                    best = item;
+                }
+            }
+            return best;
+        }
+
+        public void Interact()
+        {
+            if (Run == null || Run.IsOver || Paused || UpgradeOpen || _player == null || _player.Dead) return;
+
+            PickupItem near = FindNearestPickup(Progress.PickupRange);
+            if (near != null)
+            {
+                string message;
+                near.TryCollect(_player, out message);
+                if (!string.IsNullOrEmpty(message)) Hud.ShowHint(message, 2.4f);
+                return;
+            }
+
+            if (TruckStation.I != null && TruckStation.I.PlayerInRange)
+            {
+                if (_upgradeTokens > 0) OpenUpgrades();
+                else Hud.ShowHint("Прокачка даётся за зачищенную волну", 2f);
+                return;
+            }
+
+            Hud.ShowHint("Рядом ничего нет", 1.2f);
+        }
+
+        private void OpenUpgrades()
+        {
+            if (UpgradeOpen) return;
+            _options = UpgradePool.Roll(_rng, Progress, 3);
+            UpgradeOpen = true;
+            Time.timeScale = 0f;
+            if (_player != null) _player.InputLocked = true;
+            Hud.ShowUpgrades(_options, PickUpgrade);
+            Sfx.Play2D(AudioSynth.Upgrade, 0.4f, 0.95f);
+        }
+
+        private void HandleUpgradeKeys()
+        {
+            if (Input.GetKeyDown(KeyCode.Alpha1)) PickUpgrade(0);
+            else if (Input.GetKeyDown(KeyCode.Alpha2)) PickUpgrade(1);
+            else if (Input.GetKeyDown(KeyCode.Alpha3)) PickUpgrade(2);
+        }
+
+        private void PickUpgrade(int index)
+        {
+            if (!UpgradeOpen || _options == null || index < 0 || index >= _options.Count) return;
+            UpgradeOption option = _options[index];
+            if (!UpgradePool.Apply(option, Progress))
+            {
+                Hud.ShowHint("Это уже установлено", 1.5f);
+                return;
+            }
+
+            if (option.Kind == UpgradeKind.Ammo) _player.RefillAmmo();
+            if (option.Kind == UpgradeKind.MaxHealth) _player.Heal(9999f);
+            if (option.Kind == UpgradeKind.Armor) _player.AddArmor(option.Value);
+            _player.ApplyProgress();
+            _upgradeTokens--;
+            OnModulesChanged();
+            CloseUpgrades();
+            Sfx.Play2D(AudioSynth.Upgrade, 0.6f, 1.05f);
+            Hud.ShowHint("Получено: " + option.Title, 2.4f);
+        }
+
+        private void CloseUpgrades()
+        {
+            UpgradeOpen = false;
+            Hud.HideUpgrades();
+            Time.timeScale = Paused ? 0f : 1f;
+            if (_player != null && !_player.Dead) _player.InputLocked = false;
+        }
+
+        private void TogglePause()
+        {
+            if (UpgradeOpen) return;
+            Paused = !Paused;
+            Time.timeScale = Paused ? 0f : 1f;
+            if (_player != null && !_player.Dead) _player.InputLocked = Paused;
+            Hud.SetPaused(Paused);
+            Hud.CrosshairVisible = !Paused;
+            Sfx.SetFlame(false);
+        }
+
+        private void SpawnMapLoot()
+        {
+            for (int i = 0; i < World.LootSpots.Count; i++)
+            {
+                if (i % 3 == 2 && i > 8) continue;
+                LootDrop drop = LootTable.RollCrate(_rng);
+                if (i == 2)
+                {
+                    drop.Kind = LootKind.Module;
+                    drop.Module = ModuleCatalog.All[0];
+                    drop.Amount = 1;
+                }
+                PickupItem.Spawn(_pickupRoot, drop, World.LootSpots[i]);
             }
         }
 
-        public void OnEnemyKilled(EnemyAgent agent)
+        public void OnEnemyKilled(EnemyAgent enemy)
         {
-            if (agent == null) return;
-            _alive.Remove(agent);
-            _session.RegisterKill(new V2(agent.transform.position.x, agent.transform.position.z), agent.Kind, _rng);
-            if (_audio != null) _audio.Kill();
-            if (_blood != null) _blood.SpawnBlood(agent.transform.position, Vector3.up, 1.6f);
-            if (_rig != null) _rig.Shake(agent.Kind == EnemyKind.Boss ? 1f : 0.12f);
+            if (Run == null) return;
+            Run.AddKill(enemy.Definition.Score);
+            Waves.RegisterKill();
+            DropLoot(enemy);
+
+            if (enemy.IsBoss)
+            {
+                Hud.SetBoss(0f, false, string.Empty);
+                Sfx.Play2D(AudioSynth.BossRoar, 0.9f, 0.55f);
+                if (CameraRig.I != null) CameraRig.I.AddShake(1f);
+                Hud.ShowHint("МЯСНИК МЁРТВ", 4f);
+            }
+            else if (_rng.Chance(0.2f))
+            {
+                Sfx.Play(AudioSynth.Growl, enemy.transform.position, 0.25f, 0.65f);
+            }
         }
 
-        public void RegisterEnemy(EnemyAgent agent)
+        private void DropLoot(EnemyAgent enemy)
         {
-            if (agent != null && !_alive.Contains(agent)) _alive.Add(agent);
+            Vector3 pos = enemy.transform.position;
+            if (enemy.IsBoss)
+            {
+                LootDrop module = new LootDrop();
+                module.Kind = LootKind.Module;
+                module.Module = ModuleCatalog.All[_rng.RangeInt(0, ModuleCatalog.All.Length)];
+                module.Amount = 1;
+                PickupItem.Spawn(_pickupRoot, module, pos + new Vector3(1.5f, 0f, 1f));
+                LootDrop ammo = new LootDrop();
+                ammo.Kind = LootKind.Ammo;
+                ammo.AmmoType = WeaponKind.Rifle;
+                ammo.Amount = 120;
+                PickupItem.Spawn(_pickupRoot, ammo, pos + new Vector3(-1.5f, 0f, -1f));
+                return;
+            }
+
+            LootDrop drop = LootTable.RollEnemy(_rng);
+            if (drop.Kind == LootKind.Module && Progress.Modules.IsFull)
+            {
+                drop.Kind = LootKind.Ammo;
+                drop.AmmoType = WeaponKind.Rifle;
+                drop.Amount = 30;
+            }
+            if (drop.IsEmpty) return;
+            Vector3 offset = new Vector3(_rng.Range(-0.8f, 0.8f), 0f, _rng.Range(-0.8f, 0.8f));
+            PickupItem.Spawn(_pickupRoot, drop, pos + offset);
         }
 
-        public Vector3 PlayerPosition
+        public void NotifyHit()
         {
-            get { return _player == null ? Vector3.zero : _player.transform.position; }
+            if (Hud != null) Hud.HitMarker();
         }
 
-        public bool PlayerAlive
+        public void OnModulesChanged()
         {
-            get { return _player != null; }
+            if (Hud != null) Hud.SetModules(Progress.Modules.Slots);
         }
 
-        public TruckStation Truck
+        public void OnPlayerDied()
         {
-            get { return _truck; }
+            if (Run == null || Run.IsOver) return;
+            _phase = Phase.Done;
+            Run.End(false);
+            Hud.SetBoss(0f, false, string.Empty);
+            Hud.ShowDeath(Run);
+            Hud.CrosshairVisible = false;
+            Hud.ShowPrompt(string.Empty);
+            Sfx.SetFlame(false);
+            Time.timeScale = 1f;
         }
 
-        public float SludgeRemaining
+        private void Win()
         {
-            get { return _world == null ? 0f : _world.SludgeSecondsRemaining; }
+            if (Run == null || Run.IsOver) return;
+            _phase = Phase.Done;
+            Run.End(true);
+            Hud.SetBoss(0f, false, string.Empty);
+            Hud.ShowVictory(Run);
+            Hud.CrosshairVisible = false;
+            Hud.ShowPrompt(string.Empty);
+            Sfx.SetFlame(false);
+            if (_player != null) _player.InputLocked = true;
+            if (CameraRig.I != null) CameraRig.I.AddShake(0.4f);
         }
 
-        public static void ReloadScene()
+        private void OnDestroy()
         {
-            UnityEngine.SceneManagement.SceneManager.LoadScene(UnityEngine.SceneManagement.SceneManager.GetActiveScene().buildIndex);
-        }
-
-        public void Splash(Vector3 position)
-        {
-            if (_splashSoundDelay > Time.time) return;
-            _splashSoundDelay = Time.time + 0.4f;
-            if (_blood != null) _blood.Sparks(position, Vector3.up);
+            if (I == this) I = null;
+            Time.timeScale = 1f;
         }
     }
 }
