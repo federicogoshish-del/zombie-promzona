@@ -1,82 +1,94 @@
 using System.Collections;
 using UnityEngine;
 using ZombieCore;
+using ZombieUI;
 
 namespace ZombieGame
 {
-    /// <summary>Единственный объект сцены. Собирает карту, игрока и системы при старте.</summary>
+    /// <summary>Точка входа. Собирает весь забег из кода: карту, игрока, врагов, свет, интерфейс.</summary>
+    [DefaultExecutionOrder(-100)]
     public sealed class Bootstrap : MonoBehaviour
     {
-        public const int Seed = 20251;
+        public static Bootstrap I;
 
-        public DifficultyProfile Difficulty = DifficultyProfile.Default;
-
-        [Header("Ссылки (заполняются автоматически)")]
-        public WorldBuilder World;
-        public RunSession Session;
+        private GameObject _runRoot;
+        private bool _building;
 
         private void Awake()
         {
-            QualitySettings.vSyncCount = 1;
-            Application.targetFrameRate = 144;
-            Physics.gravity = new Vector3(0f, -24f, 0f);
+            I = this;
+            Application.targetFrameRate = 120;
+            QualitySettings.vSyncCount = 0;
+            Physics.queriesHitTriggers = false;
+            Cursor.visible = true;
+            Cursor.lockState = CursorLockMode.None;
+            AudioListener.volume = 0.85f;
+            BuildRun();
         }
 
-        private IEnumerator Start()
+        [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.AfterSceneLoad)]
+        private static void AutoStart()
         {
-            Rng rng = new Rng(Seed);
-            Session = new RunSession(Difficulty);
-
-            if (World == null) World = GetComponent<WorldBuilder>();
-            if (World == null) World = gameObject.AddComponent<WorldBuilder>();
-            World.Build(rng);
-
-            if (GetComponent<LightingSetup>() == null) gameObject.AddComponent<LightingSetup>();
-
-            GameObject player = PlayerPawn.Create(World.PlayerSpawn, Session, rng);
-            CameraRig rig = CameraRig.Create(player.transform);
-            if (rig != null)
-            {
-                rig.sludge = null;
-                rig.SetSludge(World.Sludge);
-            }
-
-            BloodSystem blood = gameObject.AddComponent<BloodSystem>();
-            CombatSystem combat = gameObject.AddComponent<CombatSystem>();
-            combat.Init(Session, blood, rig, rng);
-
-            SludgeSystem sludge = gameObject.AddComponent<SludgeSystem>();
-            sludge.Init(World.Sludge, World.GroundRenderer);
-
-            TruckStation truck = TruckStation.Create(World.PlayerSpawn, Session);
-
-            GameObject hudGo = new GameObject("HUD");
-            hudGo.transform.SetParent(player.transform, false);
-            Hud hud = hudGo.AddComponent<Hud>();
-
-            PickupField pickups = gameObject.AddComponent<PickupField>();
-            pickups.Init(Session, combat);
-
-            AudioSynth audio = gameObject.AddComponent<AudioSynth>();
-
-            GameDirector director = gameObject.AddComponent<GameDirector>();
-            director.Init(Session, World, player, combat, blood, truck, hud, audio, rng);
-
-            // Пара врагов уже гуляет по карте, чтобы игрок сразу видел движение.
-            for (int i = 0; i < 3; i++)
-            {
-                V2 spot = World.RandomSpawnPoint(rng, World.PlayerSpawn, 38f);
-                EnemyAgent.Spawn(EnemyKind.Walker, new Vector3(spot.X, 0f, spot.Z), 1f, director, i * 0.12f);
-                yield return null;
-            }
-
-            yield return new WaitForSeconds(1.4f);
-            if (Session != null && !Session.Waves.Started) director.BeginRun();
+            if (Object.FindFirstObjectByType<Bootstrap>() != null) return;
+            GameObject go = new GameObject("Bootstrap");
+            go.AddComponent<Bootstrap>();
         }
 
-        public static Bootstrap Find()
+        private void BuildRun()
         {
-            return FindFirstObjectByType<Bootstrap>();
+            if (_building) return;
+            _building = true;
+            Time.timeScale = 1f;
+            EnemyAgent.Active.Clear();
+            PickupItem.All.Clear();
+
+            _runRoot = new GameObject("Run");
+            Transform root = _runRoot.transform;
+
+            Sfx.Create(root);
+            WorldBuilder.Build(root);
+            LightingSetup.Apply(root);
+
+            PlayerProgress progress = new PlayerProgress();
+            PlayerPawn player = PlayerPawn.Create(root, progress);
+            CameraRig.Create(root, player.transform);
+            BloodSystem.Create(root);
+            CombatSystem.Create(root);
+            SludgeField sludge = new SludgeField(World.HalfSize, World.HalfSize, 0.20f, 14f, 5f);
+            SludgeSystem.Create(root, sludge);
+            TruckStation.Build(root, new Vector3(World.TruckZoneCenter.X, 0f, World.TruckZoneCenter.Z));
+
+            Hud hud = Hud.Create(root);
+            GameDirector.Create(root, hud, progress, sludge, DifficultyProfile.Default);
+
+            _building = false;
+        }
+
+        public void RestartRun()
+        {
+            if (_building) return;
+            StartCoroutine(RestartRoutine());
+        }
+
+        private IEnumerator RestartRoutine()
+        {
+            _building = true;
+            Time.timeScale = 1f;
+            Sfx.SetFlame(false);
+            Sfx.SetAmbientVolume(0f);
+            if (_runRoot != null) Destroy(_runRoot);
+            _runRoot = null;
+            EnemyAgent.Active.Clear();
+            PickupItem.All.Clear();
+            GameDirector.I = null;
+            PlayerPawn.I = null;
+            CombatSystem.I = null;
+            BloodSystem.I = null;
+            TruckStation.I = null;
+            SludgeSystem.I = null;
+            yield return null;
+            _building = false;
+            BuildRun();
         }
     }
 }

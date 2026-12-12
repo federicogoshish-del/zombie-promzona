@@ -1,116 +1,111 @@
 using UnityEngine;
-using ZombieCore;
 
 namespace ZombieGame
 {
-    /// <summary>Камера сверху: следует за игроком, покачивание, отдача, тряска.</summary>
+    /// <summary>Камера сверху под углом: слежение, покачивание, отдача и тряска.</summary>
     public sealed class CameraRig : MonoBehaviour
     {
+        public static CameraRig I;
+
+        public Camera Cam;
         public Transform Target;
-        public SludgeField sludge;
+        public Vector3 Offset = new Vector3(0f, 18f, -14f);
+        public float SmoothTime = 0.07f;
 
-        public float Distance = 26f;
-        public float Pitch = 62f;
-        public float FollowSharpness = 9f;
-        public float LookAhead = 3.4f;
-
-        private Camera _camera;
         private Vector3 _velocity;
-        private Vector2 _aim;
-        private float _kick;
-        private float _trauma;
-        private float _noiseSeed;
-        private Vector3 _basePosition;
+        private Vector3 _smoothedPosition;
+        private float _shake;
+        private float _recoil;
+        private float _bob;
+        private float _fovBase = 54f;
+        private float _fovTarget = 54f;
 
-        public Camera Camera
+        public static CameraRig Create(Transform parent, Transform target, float yaw = 0f)
         {
-            get { return _camera; }
-        }
-
-        public static CameraRig Create(Transform target)
-        {
-            Camera cam = Camera.main;
-            if (cam == null)
-            {
-                GameObject go = new GameObject("Main Camera");
-                go.tag = "MainCamera";
-                cam = go.AddComponent<Camera>();
-                go.AddComponent<AudioListener>();
-            }
-
-            cam.fieldOfView = 58f;
-            cam.nearClipPlane = 0.2f;
+            GameObject go = new GameObject("MainCamera");
+            go.transform.SetParent(parent, false);
+            go.tag = "MainCamera";
+            Camera cam = go.AddComponent<Camera>();
+            cam.clearFlags = CameraClearFlags.SolidColor;
+            cam.backgroundColor = new Color(0.015f, 0.02f, 0.018f);
+            cam.fieldOfView = 54f;
+            cam.nearClipPlane = 0.05f;
             cam.farClipPlane = 420f;
-            cam.allowHDR = true;
+            go.AddComponent<AudioListener>();
 
-            CameraRig rig = cam.GetComponent<CameraRig>();
-            if (rig == null) rig = cam.gameObject.AddComponent<CameraRig>();
+            CameraRig rig = go.AddComponent<CameraRig>();
+            rig.Cam = cam;
             rig.Target = target;
-            rig._camera = cam;
-            rig._noiseSeed = UnityEngine.Random.value * 100f;
-            rig.SnapToTarget();
+            rig.Offset = Quaternion.Euler(0f, yaw, 0f) * new Vector3(0f, 18f, -14f);
+            rig.transform.position = target.position + rig.Offset;
+            rig._smoothedPosition = rig.transform.position;
+            rig.transform.rotation = Quaternion.LookRotation(target.position + Vector3.up * 1.2f - rig.transform.position, Vector3.up);
+            I = rig;
             return rig;
         }
 
-        public void SetSludge(SludgeField field)
+        public void AddShake(float amount)
         {
-            sludge = field;
-        }
-
-        public void SetAim(Vector2 worldAim)
-        {
-            _aim = Vector2.zero;
+            _shake = Mathf.Clamp01(_shake + amount);
         }
 
         public void AddRecoil(float amount)
         {
-            _kick += amount;
+            _recoil = Mathf.Clamp(_recoil + amount * 0.045f, 0f, 1.6f);
         }
 
-        public void Shake(float amount)
+        public void SetSprint(bool sprinting)
         {
-            _trauma = Mathf.Clamp01(_trauma + amount);
+            _fovTarget = sprinting ? 60f : _fovBase;
         }
 
-        public void SnapToTarget()
+        public void SetDead(bool dead)
         {
-            if (Target == null) return;
-            _basePosition = DesiredPosition();
-            transform.position = _basePosition;
-            transform.rotation = Quaternion.Euler(Pitch, 0f, 0f);
-        }
-
-        private Vector3 DesiredPosition()
-        {
-            if (Target == null) return transform.position;
-            Vector3 focus = Target.position + (Vector3)(_aim * LookAhead);
-            focus.y = 0f;
-            Quaternion rot = Quaternion.Euler(Pitch, 0f, 0f);
-            return focus - rot * Vector3.forward * Distance;
+            _fovTarget = dead ? 47f : _fovBase;
         }
 
         private void LateUpdate()
         {
             if (Target == null) return;
-            float dt = Mathf.Min(Time.deltaTime, 0.05f);
+            Vector3 desired = Target.position + Offset;
+            _smoothedPosition = Vector3.SmoothDamp(_smoothedPosition, desired, ref _velocity, SmoothTime, Mathf.Infinity, Time.unscaledDeltaTime);
+            transform.position = _smoothedPosition;
 
-            Vector3 desired = DesiredPosition();
-            _basePosition = Vector3.SmoothDamp(_basePosition, desired, ref _velocity, 1f / Mathf.Max(1f, FollowSharpness));
+            float speed01 = 0f;
+            PlayerPawn player = PlayerPawn.I;
+            if (player != null)
+            {
+                Vector3 flat = player.PlanarVelocity;
+                speed01 = Mathf.Clamp01(flat.magnitude / 7f);
+            }
 
-            _kick = Mathf.Lerp(_kick, 0f, 1f - Mathf.Exp(-11f * dt));
-            _trauma = Mathf.Lerp(_trauma, 0f, 1f - Mathf.Exp(-2.6f * dt));
+            _bob += Time.unscaledDeltaTime * Mathf.Lerp(2f, 9f, speed01);
+            float bobX = Mathf.Sin(_bob * 1.7f) * 0.045f * speed01;
+            float bobY = Mathf.Abs(Mathf.Sin(_bob)) * 0.07f * speed01;
 
-            float t = Time.time * 11f + _noiseSeed;
-            float shake = _trauma * _trauma;
-            Vector3 jitter = new Vector3(
-                (Mathf.PerlinNoise(t, 0.3f) - 0.5f) * 1.1f,
-                (Mathf.PerlinNoise(0.7f, t) - 0.5f) * 0.7f,
-                0f) * shake;
+            float shakeNow = _shake * _shake;
+            float sx = (Mathf.PerlinNoise(Time.unscaledTime * 32f, 1.3f) - 0.5f) * 0.7f * shakeNow;
+            float sy = (Mathf.PerlinNoise(1.7f, Time.unscaledTime * 30f) - 0.5f) * 0.7f * shakeNow;
+            _shake = Mathf.MoveTowards(_shake, 0f, Time.unscaledDeltaTime * 2.2f);
+            _recoil = Mathf.MoveTowards(_recoil, 0f, Time.unscaledDeltaTime * 7f);
 
-            float roll = (Mathf.PerlinNoise(t * 0.8f, 4.1f) - 0.5f) * 3.2f * shake;
+            Vector3 lookTarget = Target.position + Vector3.up * 1.25f;
+            transform.position += new Vector3(bobX + sx, bobY + sy, 0f);
+            Quaternion rot = Quaternion.LookRotation(lookTarget - transform.position, Vector3.up);
+            rot *= Quaternion.Euler(-_recoil * 2.2f, 0f, sx * 1.5f);
+            transform.rotation = rot;
 
-            transform.position = _basePosition + jitter;
-            transform.rotation = Quaternion.Euler(Pitch - _kick, 0f, roll);
+            if (Cam != null)
+            {
+                Cam.fieldOfView = Mathf.Lerp(Cam.fieldOfView, _fovTarget, Time.unscaledDeltaTime * 6f);
+                float lag = _recoil * 0.25f;
+                transform.position -= transform.forward * lag;
+            }
+        }
+
+        public void SetOffsetStatic(Vector3 offset)
+        {
+            Offset = offset;
         }
     }
 }
