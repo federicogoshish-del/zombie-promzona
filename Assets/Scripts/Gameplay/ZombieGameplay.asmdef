@@ -1,0 +1,17 @@
+{
+    "name": "ZombieGameplay",
+    "rootNamespace": "ZombieGame",
+    "references": [
+        "ZombieCore",
+        "ZombieUI"
+    ],
+    "includePlatforms": [],
+    "excludePlatforms": [],
+    "allowUnsafeCode": false,
+    "overrideReferences": false,
+    "precompiledReferences": [],
+    "autoReferenced": true,
+    "defineConstraints": [],
+    "versionDefines": [],
+    "noEngineReferences": false
+}
