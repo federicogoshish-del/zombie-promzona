@@ -1,19 +1,19 @@
 using UnityEngine;
 using UnityEngine.UI;
 
-namespace ZombieGame
+namespace ZombieUI
 {
-    /// <summary>Мелкие помощники для сборки uGUI из кода.</summary>
+    /// <summary>Мелкие помощники для интерфейса, собранного кодом.</summary>
     public static class UiKit
     {
-        private static Sprite _white;
         private static Font _font;
+        private static Sprite _white;
 
         public static Font Font
         {
             get
             {
-                if (_font == null) _font = Resources.GetBuiltinResource<Font>("LegacyRuntime.ttf");
+                if (_font == null) _font = LoadFont();
                 return _font;
             }
         }
@@ -25,128 +25,127 @@ namespace ZombieGame
                 if (_white == null)
                 {
                     Texture2D tex = new Texture2D(4, 4, TextureFormat.RGBA32, false);
-                    Color[] pixels = new Color[16];
-                    for (int i = 0; i < pixels.Length; i++) pixels[i] = Color.white;
-                    tex.SetPixels(pixels);
+                    Color[] px = new Color[16];
+                    for (int i = 0; i < px.Length; i++) px[i] = Color.white;
+                    tex.SetPixels(px);
                     tex.Apply();
                     tex.wrapMode = TextureWrapMode.Clamp;
-                    _white = Sprite.Create(tex, new Rect(0f, 0f, 4f, 4f), new Vector2(0.5f, 0.5f), 4f);
+                    _white = Sprite.Create(tex, new Rect(0f, 0f, 4f, 4f), new Vector2(0.5f, 0.5f), 100f);
                 }
                 return _white;
             }
         }
 
-        public static Canvas CreateCanvas(string name, int sortOrder)
+        private static Font LoadFont()
         {
-            GameObject go = new GameObject(name);
-            Canvas canvas = go.AddComponent<Canvas>();
-            canvas.renderMode = RenderMode.ScreenSpaceOverlay;
-            canvas.sortingOrder = sortOrder;
-            CanvasScaler scaler = go.AddComponent<CanvasScaler>();
-            scaler.uiScaleMode = CanvasScaler.ScaleMode.ScaleWithScreenSize;
-            scaler.referenceResolution = new Vector2(1920f, 1080f);
-            scaler.matchWidthOrHeight = 0.5f;
-            go.AddComponent<GraphicRaycaster>();
-            return canvas;
+            Font f = null;
+            try { f = Resources.GetBuiltinResource<Font>("LegacyRuntime.ttf"); } catch { }
+            if (f == null)
+            {
+                try { f = Resources.GetBuiltinResource<Font>("Arial.ttf"); } catch { }
+            }
+            if (f == null)
+            {
+                string[] names = Font.GetOSInstalledFontNames();
+                if (names != null && names.Length > 0) f = Font.CreateDynamicFontFromOSFont(names[0], 24);
+            }
+            if (f == null)
+            {
+                f = Font.CreateDynamicFontFromOSFont("Arial", 24);
+            }
+            return f;
         }
 
-        public static RectTransform Rect(Transform parent, string name)
+        public static RectTransform Rect(Transform parent, string name, Vector2 anchorMin, Vector2 anchorMax, Vector2 pivot, Vector2 position, Vector2 size)
         {
             GameObject go = new GameObject(name, typeof(RectTransform));
-            RectTransform rt = go.GetComponent<RectTransform>();
-            rt.SetParent(parent, false);
-            return rt;
-        }
-
-        public static RectTransform Panel(Transform parent, string name, Vector2 anchor, Vector2 pivot, Vector2 position, Vector2 size, Color color)
-        {
-            RectTransform rt = Rect(parent, name);
-            rt.anchorMin = anchor;
-            rt.anchorMax = anchor;
+            go.transform.SetParent(parent, false);
+            RectTransform rt = (RectTransform)go.transform;
+            rt.anchorMin = anchorMin;
+            rt.anchorMax = anchorMax;
             rt.pivot = pivot;
             rt.anchoredPosition = position;
             rt.sizeDelta = size;
-            Image image = rt.gameObject.AddComponent<Image>();
-            image.sprite = White;
-            image.color = color;
-            image.raycastTarget = false;
             return rt;
         }
 
-        public static RectTransform Stretch(Transform parent, string name, Vector2 offsetMin, Vector2 offsetMax)
+        public static RectTransform Stretch(Transform parent, string name)
         {
-            RectTransform rt = Rect(parent, name);
-            rt.anchorMin = Vector2.zero;
-            rt.anchorMax = Vector2.one;
-            rt.offsetMin = offsetMin;
-            rt.offsetMax = offsetMax;
+            RectTransform rt = Rect(parent, name, Vector2.zero, Vector2.one, new Vector2(0.5f, 0.5f), Vector2.zero, Vector2.zero);
+            rt.offsetMin = Vector2.zero;
+            rt.offsetMax = Vector2.zero;
             return rt;
         }
 
-        public static Text Label(Transform parent, string name, string text, int size, Color color, TextAnchor align)
+        public static Image Panel(Transform parent, string name, Vector2 anchorMin, Vector2 anchorMax, Vector2 pivot, Vector2 position, Vector2 size, Color color)
         {
-            RectTransform rt = Rect(parent, name);
-            Text label = rt.gameObject.AddComponent<Text>();
-            label.font = Font;
-            label.text = text;
-            label.fontSize = size;
-            label.color = color;
-            label.alignment = align;
-            label.horizontalOverflow = HorizontalWrapMode.Overflow;
-            label.verticalOverflow = VerticalWrapMode.Overflow;
-            label.raycastTarget = false;
-            label.supportRichText = true;
-            return label;
+            RectTransform rt = Rect(parent, name, anchorMin, anchorMax, pivot, position, size);
+            Image img = rt.gameObject.AddComponent<Image>();
+            img.sprite = White;
+            img.color = color;
+            return img;
         }
 
-        public static Text LabelAnchored(Transform parent, string name, string text, int size, Color color, TextAnchor align, Vector2 anchor, Vector2 pivot, Vector2 position, Vector2 box)
+        public static Image Bar(Transform parent, string name, Vector2 pivot, Vector2 position, Vector2 size, Color background, Color fillColor, out Image fill)
         {
-            Text label = Label(parent, name, text, size, color, align);
-            RectTransform rt = label.rectTransform;
-            rt.anchorMin = anchor;
-            rt.anchorMax = anchor;
-            rt.pivot = pivot;
-            rt.anchoredPosition = position;
-            rt.sizeDelta = box;
-            return label;
+            Image bg = Panel(parent, name, pivot, pivot, pivot, position, size, background);
+            RectTransform fillRt = Rect(bg.transform, "Fill", Vector2.zero, Vector2.one, new Vector2(0f, 0.5f), Vector2.zero, Vector2.zero);
+            fillRt.offsetMin = new Vector2(2f, 2f);
+            fillRt.offsetMax = new Vector2(-2f, -2f);
+            fill = fillRt.gameObject.AddComponent<Image>();
+            fill.sprite = White;
+            fill.color = fillColor;
+            return bg;
         }
 
-        public static RectTransform Bar(Transform parent, string name, Vector2 anchor, Vector2 position, Vector2 size, Color background, Color fill, out Image fillImage)
-        {
-            RectTransform root = Panel(parent, name, anchor, new Vector2(0f, 0.5f), position, size, background);
-            RectTransform fillRect = Stretch(root, "Fill", new Vector2(0f, 0f), Vector2.zero);
-            fillRect.anchorMin = Vector2.zero;
-            fillRect.anchorMax = new Vector2(1f, 1f);
-            fillRect.offsetMin = Vector2.zero;
-            fillRect.offsetMax = Vector2.zero;
-            fillImage = fillRect.gameObject.AddComponent<Image>();
-            fillImage.sprite = White;
-            fillImage.color = fill;
-            fillImage.type = Image.Type.Filled;
-            fillImage.fillMethod = Image.FillMethod.Horizontal;
-            fillImage.fillOrigin = 0;
-            fillImage.fillAmount = 1f;
-            fillImage.raycastTarget = false;
-            return root;
-        }
-
-        public static void SetBar(Image fill, float value01)
+        public static void SetFill(Image fill, float value01)
         {
             if (fill == null) return;
-            fill.fillAmount = Mathf.Clamp01(value01);
+            float v = Mathf.Clamp01(value01);
+            RectTransform rt = fill.rectTransform;
+            rt.anchorMin = new Vector2(0f, 0f);
+            rt.anchorMax = new Vector2(v, 1f);
+            rt.offsetMin = new Vector2(2f, 2f);
+            rt.offsetMax = new Vector2(-2f, -2f);
         }
 
-        public static void SetText(Text label, string text)
+        public static Text Label(Transform parent, string name, string text, int size, TextAnchor anchor, Color color, Vector2 min, Vector2 max, Vector2 pivot, Vector2 position, Vector2 box)
         {
-            if (label != null && label.text != text) label.text = text;
+            RectTransform rt = Rect(parent, name, min, max, pivot, position, box);
+            Text t = rt.gameObject.AddComponent<Text>();
+            t.font = Font;
+            t.text = text;
+            t.fontSize = size;
+            t.color = color;
+            t.alignment = anchor;
+            t.horizontalOverflow = HorizontalWrapMode.Wrap;
+            t.verticalOverflow = VerticalWrapMode.Overflow;
+            t.raycastTarget = false;
+            Outline outline = rt.gameObject.AddComponent<Outline>();
+            outline.effectColor = new Color(0f, 0f, 0f, 0.85f);
+            outline.effectDistance = new Vector2(1.6f, -1.6f);
+            return t;
         }
 
-        public static void Show(CanvasGroup group, bool visible)
+        public static Button Button(Transform parent, string name, Vector2 pivot, Vector2 position, Vector2 size, Color color, out Text label)
         {
-            if (group == null) return;
-            group.alpha = visible ? 1f : 0f;
-            group.blocksRaycasts = visible;
-            group.interactable = visible;
+            Image img = Panel(parent, name, pivot, pivot, pivot, position, size, color);
+            Button b = img.gameObject.AddComponent<Button>();
+            b.targetGraphic = img;
+            ColorBlock colors = b.colors;
+            colors.normalColor = Color.white;
+            colors.highlightedColor = new Color(1.25f, 1.2f, 1.1f, 1f);
+            colors.pressedColor = new Color(0.8f, 0.8f, 0.8f, 1f);
+            colors.colorMultiplier = 1f;
+            b.colors = colors;
+            label = Label(img.transform, "Label", string.Empty, 24, TextAnchor.MiddleCenter, Color.white, Vector2.zero, Vector2.one, new Vector2(0.5f, 0.5f), Vector2.zero, Vector2.zero);
+            RectTransform lrt = label.rectTransform;
+            lrt.anchorMin = Vector2.zero;
+            lrt.anchorMax = Vector2.one;
+            lrt.offsetMin = new Vector2(10f, 8f);
+            lrt.offsetMax = new Vector2(-10f, -8f);
+            label.alignment = TextAnchor.MiddleLeft;
+            return b;
         }
     }
 }

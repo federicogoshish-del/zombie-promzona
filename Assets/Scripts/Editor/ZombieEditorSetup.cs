@@ -1,108 +1,163 @@
+using System.IO;
 using UnityEditor;
 using UnityEditor.SceneManagement;
 using UnityEngine;
 using UnityEngine.Rendering;
 using UnityEngine.Rendering.Universal;
+using UnityEngine.SceneManagement;
+using ZombieGame;
 
 namespace ZombieGame.EditorTools
 {
-    /// <summary>Автонастройка URP, цветового пространства и сцены при импорте.</summary>
+    /// <summary>Автонастройка проекта: URP, цветовое пространство, сцена, build settings.</summary>
     [InitializeOnLoad]
     public static class ZombieEditorSetup
     {
-        private const string SettingsFolder = "Assets/Settings";
-        private const string PipelinePath = "Assets/Settings/ZombieURP.asset";
         private const string ScenePath = "Assets/Scenes/Main.unity";
-        private const string InitializedKey = "ZombiePromzona.Initialized.v2";
+        private const string SettingsFolder = "Assets/Settings";
+        private const string UrpPath = SettingsFolder + "/ZombieURP.asset";
+        private const string RendererPath = SettingsFolder + "/ZombieRenderer.asset";
+        private const string SessionKey = "ZombieSetupDone";
 
         static ZombieEditorSetup()
         {
             EditorApplication.delayCall += AutoSetup;
         }
 
-        [MenuItem("Zombie/Настроить проект (URP, сцена)")]
-        public static void AutoSetup()
+        private static void AutoSetup()
         {
-            bool fresh = !EditorPrefs.GetBool(InitializedKey, false);
-            ConfigurePipeline();
-            ConfigurePlayerSettings();
-            ConfigureScene();
-            if (fresh) EditorPrefs.SetBool(InitializedKey, true);
+            if (EditorApplication.isPlayingOrWillChangePlaymode) return;
+            EnsureProject(false);
+            if (!SessionState.GetBool(SessionKey, false))
+            {
+                SessionState.SetBool(SessionKey, true);
+                OpenMainSceneIfNeeded();
+            }
+        }
+
+        [MenuItem("Zombie/Настроить проект (URP, сцена)")]
+        public static void SetupMenu()
+        {
+            EnsureProject(true);
+            OpenMainSceneIfNeeded();
+            EditorUtility.DisplayDialog("Зомби-шутер", "Проект настроен. Откройте сцену Assets/Scenes/Main.unity и нажмите Play.", "Ок");
         }
 
         [MenuItem("Zombie/Открыть сцену Main")]
-        public static void OpenMainScene()
+        public static void OpenSceneMenu()
         {
-            if (System.IO.File.Exists(ScenePath))
-            {
-                EditorSceneManager.OpenScene(ScenePath);
-            }
-            else
-            {
-                Debug.LogWarning("Сцена Main.unity не найдена: " + ScenePath);
-            }
+            EnsureScene();
+            if (EditorApplication.isPlaying) return;
+            EditorSceneManager.OpenScene(ScenePath);
         }
 
-        private static void ConfigurePipeline()
+        [MenuItem("Zombie/Пересоздать сцену Main")]
+        public static void RecreateSceneMenu()
         {
-            if (GraphicsSettings.defaultRenderPipeline is UniversalRenderPipelineAsset) return;
+            if (File.Exists(ScenePath)) AssetDatabase.DeleteAsset(ScenePath);
+            EnsureScene();
+            OpenMainSceneIfNeeded();
+        }
 
-            UniversalRenderPipelineAsset existing = AssetDatabase.LoadAssetAtPath<UniversalRenderPipelineAsset>(PipelinePath);
-            if (existing == null)
-            {
-                if (!AssetDatabase.IsValidFolder(SettingsFolder))
-                {
-                    AssetDatabase.CreateFolder("Assets", "Settings");
-                }
-
-                UniversalRenderPipelineAsset asset = UniversalRenderPipelineAsset.Create();
-                asset.name = "ZombieURP";
-                asset.renderScale = 1f;
-                asset.shadowDistance = 90f;
-                asset.supportsHDR = true;
-                AssetDatabase.CreateAsset(asset, PipelinePath);
-                AssetDatabase.SaveAssets();
-                existing = asset;
-                Debug.Log("Создан URP asset: " + PipelinePath);
-            }
-
-            GraphicsSettings.defaultRenderPipeline = existing;
-            QualitySettings.renderPipeline = existing;
+        public static void EnsureProject(bool verbose)
+        {
+            EnsureFolders();
+            SetupUrp(verbose);
+            SetupPlayerSettings();
+            EnsureScene();
+            AddSceneToBuild();
             AssetDatabase.SaveAssets();
         }
 
-        private static void ConfigurePlayerSettings()
+        private static void EnsureFolders()
+        {
+            if (!AssetDatabase.IsValidFolder("Assets/Scenes")) AssetDatabase.CreateFolder("Assets", "Scenes");
+            if (!AssetDatabase.IsValidFolder(SettingsFolder)) AssetDatabase.CreateFolder("Assets", "Settings");
+        }
+
+        private static void SetupUrp(bool verbose)
+        {
+            UniversalRenderPipelineAsset asset = AssetDatabase.LoadAssetAtPath<UniversalRenderPipelineAsset>(UrpPath);
+            if (asset == null)
+            {
+                try
+                {
+                    UniversalRendererData renderer = AssetDatabase.LoadAssetAtPath<UniversalRendererData>(RendererPath);
+                    if (renderer == null)
+                    {
+                        renderer = ScriptableObject.CreateInstance<UniversalRendererData>();
+                        AssetDatabase.CreateAsset(renderer, RendererPath);
+                    }
+                    asset = UniversalRenderPipelineAsset.Create(renderer);
+                    AssetDatabase.CreateAsset(asset, UrpPath);
+                    EditorUtility.SetDirty(asset);
+                    EditorUtility.SetDirty(renderer);
+                    if (verbose) Debug.Log("Zombie: создан URP asset " + UrpPath);
+                }
+                catch (System.Exception e)
+                {
+                    Debug.LogWarning("Zombie: не удалось создать URP asset. Игра запустится на встроенном рендере. " + e.Message);
+                    return;
+                }
+            }
+
+            if (asset == null) return;
+            GraphicsSettings.defaultRenderPipeline = asset;
+            string[] levels = QualitySettings.names;
+            for (int i = 0; i < levels.Length; i++)
+            {
+                QualitySettings.SetQualityLevel(i, false);
+                QualitySettings.renderPipeline = asset;
+            }
+            if (levels.Length > 0) QualitySettings.SetQualityLevel(levels.Length - 1, false);
+            AssetDatabase.SaveAssets();
+        }
+
+        private static void SetupPlayerSettings()
         {
             PlayerSettings.colorSpace = ColorSpace.Linear;
-            PlayerSettings.companyName = "Promzona";
             PlayerSettings.productName = "Мёртвая промзона";
+            PlayerSettings.companyName = "Local Games";
             PlayerSettings.defaultScreenWidth = 1600;
             PlayerSettings.defaultScreenHeight = 900;
-            PlayerSettings.fullScreenMode = FullScreenMode.Windowed;
             PlayerSettings.runInBackground = true;
         }
 
-        private static void ConfigureScene()
+        private static void EnsureScene()
         {
-            if (!System.IO.File.Exists(ScenePath)) return;
+            if (!File.Exists(ScenePath)) CreateScene();
+        }
 
+        private static void CreateScene()
+        {
+            if (EditorApplication.isPlaying) return;
+            Scene scene = EditorSceneManager.NewScene(NewSceneSetup.EmptyScene, NewSceneMode.Single);
+            GameObject go = new GameObject("Bootstrap");
+            go.AddComponent<Bootstrap>();
+            EditorSceneManager.SaveScene(scene, ScenePath);
+            AssetDatabase.Refresh();
+            Debug.Log("Zombie: создана сцена " + ScenePath);
+        }
+
+        private static void AddSceneToBuild()
+        {
             EditorBuildSettingsScene[] scenes = EditorBuildSettings.scenes;
-            bool present = false;
             for (int i = 0; i < scenes.Length; i++)
             {
-                if (scenes[i].path == ScenePath) present = true;
+                if (scenes[i].path == ScenePath) return;
             }
+            EditorBuildSettingsScene[] next = new EditorBuildSettingsScene[scenes.Length + 1];
+            System.Array.Copy(scenes, next, scenes.Length);
+            next[scenes.Length] = new EditorBuildSettingsScene(ScenePath, true);
+            EditorBuildSettings.scenes = next;
+        }
 
-            if (!present)
-            {
-                EditorBuildSettingsScene[] next = new EditorBuildSettingsScene[scenes.Length + 1];
-                next[0] = new EditorBuildSettingsScene(ScenePath, true);
-                for (int i = 0; i < scenes.Length; i++) next[i + 1] = scenes[i];
-                EditorBuildSettings.scenes = next;
-            }
-
+        private static void OpenMainSceneIfNeeded()
+        {
             if (EditorApplication.isPlayingOrWillChangePlaymode) return;
-            if (EditorSceneManager.GetActiveScene().path != ScenePath && string.IsNullOrEmpty(EditorSceneManager.GetActiveScene().path))
+            Scene active = SceneManager.GetActiveScene();
+            if (active.path == ScenePath) return;
+            if (string.IsNullOrEmpty(active.path) && !active.isDirty)
             {
                 EditorSceneManager.OpenScene(ScenePath);
             }
