@@ -1,351 +1,367 @@
-using System.Collections.Generic;
 using UnityEngine;
 using ZombieCore;
 
 namespace ZombieGame
 {
-    /// <summary>Снаряды: движение, рикошет, взрывы, поджигание, спираль.</summary>
+    /// <summary>Снаряды, попадания, рикошет, взрывы, поджигание и спираль.</summary>
     public sealed class CombatSystem : MonoBehaviour
     {
-        private sealed class Projectile
+        public static CombatSystem I;
+
+        private const int PoolSize = 180;
+        private const int PlayerMask = (1 << 8) | (1 << 0);
+        private const int EnemyMask = (1 << 9) | (1 << 0);
+
+        private sealed class Bullet
         {
-            public Transform View;
+            public GameObject Go;
+            public TrailRenderer Trail;
             public ProjectileSpec Spec;
-            public Vector3 Direction;
             public Vector3 Position;
-            public float Age;
-            public float MaxAge;
-            public int BouncesLeft;
-            public bool Alive = true;
+            public Vector3 Velocity;
+            public Vector3 SpiralCenter;
             public SpiralPath Spiral;
-            public bool IsSpiral;
-            public Transform Owner;
+            public float Life;
+            public float DamageScale;
+            public int Bounces;
+            public int Mask;
+            public bool FromPlayer;
+            public bool Active;
+            public bool SpiralActive;
         }
 
-        private readonly List<Projectile> _projectiles = new List<Projectile>(128);
-        private readonly List<Light> _flashes = new List<Light>(16);
-        private readonly Dictionary<EnemyAgent, BurnState> _burns = new Dictionary<EnemyAgent, BurnState>();
-
-        private RunSession _session;
-        private BloodSystem _blood;
-        private CameraRig _rig;
-        private AudioSynth _audio;
-        private Rng _rng;
+        private Bullet[] _pool;
+        private int _cursor;
         private Transform _root;
-        private Material _bulletMaterial;
-        private Material _fireMaterial;
+        private Material _playerMat;
+        private Material _explosiveMat;
+        private Material _spiralMat;
+        private Material _enemyMat;
+        private Material _trailPlayer;
+        private Material _trailEnemy;
 
-        public void Init(RunSession session, BloodSystem blood, CameraRig rig, Rng rng)
+        public static CombatSystem Create(Transform parent)
         {
-            _session = session;
-            _blood = blood;
-            _rig = rig;
-            _rng = rng;
-            _audio = GetComponent<AudioSynth>();
-            _root = new GameObject("ProjectileRoot").transform;
-            _root.SetParent(transform, false);
-
-            Shader shader = Shader.Find("Universal Render Pipeline/Lit");
-            if (shader == null) shader = Shader.Find("Standard");
-            _bulletMaterial = new Material(shader);
-            _bulletMaterial.color = new Color(1f, 0.86f, 0.42f);
-            _bulletMaterial.EnableKeyword("_EMISSION");
-            _bulletMaterial.SetColor("_EmissionColor", new Color(1f, 0.6f, 0.1f) * 2.4f);
-
-            _fireMaterial = new Material(shader);
-            _fireMaterial.color = new Color(1f, 0.42f, 0.1f);
-            _fireMaterial.EnableKeyword("_EMISSION");
-            _fireMaterial.SetColor("_EmissionColor", new Color(1f, 0.35f, 0.05f) * 3f);
+            GameObject go = new GameObject("CombatSystem");
+            go.transform.SetParent(parent, false);
+            CombatSystem sys = go.AddComponent<CombatSystem>();
+            sys.Build();
+            return sys;
         }
 
-        public void Fire(Vector3 origin, Vector3 direction, Transform owner)
+        private void Build()
         {
-            if (_session == null) return;
-            WeaponDefinition weapon = _session.Weapons.ActiveWeapon.Definition;
-            ShotPattern pattern = ModuleCombiner.Build(weapon, _session.Modules, _rng);
-            float damageScale = _session.Upgrades.PlayerDamageMultiplier;
+            I = this;
+            _root = transform;
+            _playerMat = Mat.Emissive(new Color(1f, 0.78f, 0.32f), 3.2f);
+            _explosiveMat = Mat.Emissive(new Color(1f, 0.35f, 0.10f), 3.4f);
+            _spiralMat = Mat.Emissive(new Color(0.65f, 0.35f, 1f), 3.2f);
+            _enemyMat = Mat.Emissive(new Color(0.55f, 1f, 0.35f), 2.6f);
+            _trailPlayer = Mat.Emissive(new Color(1f, 0.7f, 0.25f), 2f);
+            _trailEnemy = Mat.Emissive(new Color(0.5f, 1f, 0.3f), 2f);
 
-            Vector3 flatDir = new Vector3(direction.x, 0f, direction.z);
-            if (flatDir.sqrMagnitude < 0.0001f) flatDir = Vector3.forward;
-            flatDir.Normalize();
+            _pool = new Bullet[PoolSize];
+            for (int i = 0; i < PoolSize; i++)
+            {
+                GameObject go = GameObject.CreatePrimitive(PrimitiveType.Sphere);
+                go.name = "Projectile";
+                go.transform.SetParent(_root, false);
+                go.transform.localScale = Vector3.one * 0.16f;
+                Geo.RemoveColliders(go);
+                Renderer r = go.GetComponent<Renderer>();
+                r.sharedMaterial = _playerMat;
+                r.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.Off;
+                TrailRenderer trail = go.AddComponent<TrailRenderer>();
+                trail.time = 0.075f;
+                trail.startWidth = 0.13f;
+                trail.endWidth = 0f;
+                trail.numCapVertices = 2;
+                trail.material = _trailPlayer;
+                trail.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.Off;
+                trail.autodestruct = false;
+                go.SetActive(false);
+                Bullet b = new Bullet();
+                b.Go = go;
+                b.Trail = trail;
+                _pool[i] = b;
+            }
+        }
+
+        public void FirePlayer(ShotPattern pattern, Vector3 origin, Vector3 aimDirection, float damageScale, Vector3 playerPosition)
+        {
+            if (pattern == null) return;
+            aimDirection.y = 0f;
+            if (aimDirection.sqrMagnitude < 0.001f) aimDirection = Vector3.forward;
+            aimDirection.Normalize();
+            float baseAngle = Mathf.Atan2(aimDirection.z, aimDirection.x) * Mathf.Rad2Deg;
 
             for (int i = 0; i < pattern.Shots.Length; i++)
             {
                 ProjectileSpec spec = pattern.Shots[i];
-                spec.Damage *= Mathf.Max(0.1f, damageScale);
-                if (spec.ExplosionRadius > 0f) spec.ExplosionDamage *= Mathf.Max(0.1f, damageScale);
-                if (spec.BurnDps > 0f) spec.BurnDps *= Mathf.Max(0.1f, damageScale);
-
-                Vector3 dir;
+                spec.Damage *= damageScale;
+                spec.ExplosionDamage *= damageScale;
+                spec.BurnDps *= damageScale;
+                float angle = baseAngle + pattern.AnglesDeg[i];
+                Vector3 dir = new Vector3(Mathf.Cos(angle * Mathf.Deg2Rad), 0f, Mathf.Sin(angle * Mathf.Deg2Rad));
+                Material mat = spec.IsExplosive ? _explosiveMat : (spec.Spiral ? _spiralMat : _playerMat);
+                Vector3 spawn = origin;
                 if (spec.Spiral)
                 {
-                    dir = Quaternion.Euler(0f, pattern.AnglesDeg[i], 0f) * flatDir;
+                    spawn = playerPosition + Vector3.up * 1.1f;
                 }
-                else
+                Bullet b = Spawn(spec, spawn, dir, true, PlayerMask, damageScale, mat, _trailPlayer);
+                if (b == null) continue;
+                if (spec.Spiral)
                 {
-                    dir = Quaternion.Euler(0f, pattern.AnglesDeg[i], 0f) * flatDir;
+                    b.SpiralActive = true;
+                    b.SpiralCenter = playerPosition + Vector3.up * 1.1f;
+                    b.Spiral = SpiralPath.Create(0.9f, angle, ((int)angle) % 2 == 0);
+                    b.Position = b.SpiralCenter + new Vector3(Mathf.Cos(angle * Mathf.Deg2Rad), 0f, Mathf.Sin(angle * Mathf.Deg2Rad)) * 0.9f;
+                    b.Go.transform.position = b.Position;
                 }
-
-                Spawn(spec, origin + Vector3.up * 1.1f, dir, owner, spec.Spiral);
             }
-
-            if (_rig != null) _rig.AddRecoil(pattern.Recoil * 0.35f);
         }
 
-        private void Spawn(ProjectileSpec spec, Vector3 origin, Vector3 direction, Transform owner, bool spiral)
+        public void FireEnemy(Vector3 origin, Vector3 direction, float damage, float speed, float size = 0.28f)
         {
-            GameObject go = GameObject.CreatePrimitive(PrimitiveType.Sphere);
-            go.name = "Bullet";
-            Collider c = go.GetComponent<Collider>();
-            if (c != null) Destroy(c);
-            go.transform.SetParent(_root, false);
-            go.transform.position = origin;
-            float scale = spec.IsExplosive ? 0.19f : 0.09f;
-            go.transform.localScale = Vector3.one * scale;
-            go.GetComponent<Renderer>().sharedMaterial = spec.Ignites ? _fireMaterial : _bulletMaterial;
+            ProjectileSpec spec = new ProjectileSpec();
+            spec.Damage = damage;
+            spec.Speed = speed;
+            spec.Lifetime = 4.5f;
+            spec.Radius = 0.2f;
+            spec.Bounces = 0;
+            spec.ExplosionRadius = 0f;
+            spec.BurnDps = 0f;
+            spec.BurnSeconds = 0f;
+            Bullet b = Spawn(spec, origin, direction.normalized, false, EnemyMask, 1f, _enemyMat, _trailEnemy);
+            if (b != null) b.Go.transform.localScale = Vector3.one * size;
+        }
 
-            Projectile p = new Projectile();
-            p.View = go.transform;
-            p.Spec = spec;
-            p.Direction = direction.normalized;
-            p.Position = origin;
-            p.MaxAge = spec.Lifetime;
-            p.BouncesLeft = spec.Bounces;
-            p.Owner = owner;
-            p.IsSpiral = spiral;
-            if (spiral)
-            {
-                p.Spiral = SpiralPath.Create(0.4f, Mathf.Atan2(direction.z, direction.x) * Mathf.Rad2Deg, _rng.Chance(0.5f));
-            }
+        private Bullet Spawn(ProjectileSpec spec, Vector3 position, Vector3 direction, bool fromPlayer, int mask, float damageScale, Material mat, Material trailMat)
+        {
+            Bullet b = _pool[_cursor];
+            _cursor = (_cursor + 1) % _pool.Length;
+            b.Spec = spec;
+            b.Position = position;
+            b.Velocity = direction * spec.Speed;
+            b.Life = spec.Lifetime;
+            b.DamageScale = damageScale;
+            b.Bounces = spec.Bounces;
+            b.Mask = mask;
+            b.FromPlayer = fromPlayer;
+            b.Active = true;
+            b.SpiralActive = false;
+            b.Go.SetActive(true);
+            b.Go.transform.position = position;
+            b.Go.transform.localScale = Vector3.one * (spec.IsExplosive ? 0.22f : 0.16f);
+            b.Go.transform.rotation = Quaternion.LookRotation(direction, Vector3.up);
+            Renderer r = b.Go.GetComponent<Renderer>();
+            r.sharedMaterial = mat;
+            b.Trail.material = trailMat;
+            b.Trail.Clear();
+            b.Trail.emitting = true;
+            return b;
+        }
 
-            _projectiles.Add(p);
+        private void Despawn(Bullet b)
+        {
+            if (!b.Active) return;
+            b.Active = false;
+            b.Go.SetActive(false);
+            b.Trail.emitting = false;
         }
 
         private void Update()
         {
             float dt = Time.deltaTime;
             if (dt <= 0f) return;
-
-            UpdateBurns(dt);
-
-            for (int i = _projectiles.Count - 1; i >= 0; i--)
+            for (int i = 0; i < _pool.Length; i++)
             {
-                Projectile p = _projectiles[i];
-                if (!p.Alive || p.View == null)
+                Bullet b = _pool[i];
+                if (b == null || !b.Active) continue;
+
+                b.Life -= dt;
+                Vector3 next;
+                if (b.SpiralActive)
                 {
-                    if (p.View != null) Destroy(p.View.gameObject);
-                    _projectiles.RemoveAt(i);
-                    continue;
-                }
-
-                StepProjectile(p, dt);
-                p.Age += dt;
-                if (p.Age >= p.MaxAge) KillProjectile(p);
-            }
-
-            for (int i = _flashes.Count - 1; i >= 0; i--)
-            {
-                if (_flashes[i] == null) { _flashes.RemoveAt(i); continue; }
-                _flashes[i].intensity -= dt * 22f;
-                if (_flashes[i].intensity <= 0f)
-                {
-                    Destroy(_flashes[i].gameObject);
-                    _flashes.RemoveAt(i);
-                }
-            }
-        }
-
-        private void StepProjectile(Projectile p, float dt)
-        {
-            float step = p.Spec.Speed * dt;
-            Vector3 dir = p.Direction;
-
-            if (p.IsSpiral)
-            {
-                Vector3 ownerPos = p.Owner == null ? Vector3.zero : p.Owner.position;
-                Vector3 offset = p.Spiral.Step(dt, 2.6f);
-                Vector3 ahead = ownerPos + offset;
-                dir = (ahead - p.Position).normalized;
-                step = Mathf.Max(step * 0.4f, 6f * dt);
-            }
-
-            float remaining = step;
-            int guard = 0;
-            while (remaining > 0.0001f && guard++ < 4)
-            {
-                float travel = Mathf.Min(remaining, 1.2f);
-                Vector3 next = p.Position + dir * travel;
-
-                RaycastHit hit;
-                if (Physics.Raycast(p.Position, dir, out hit, travel + 0.12f, ~0, QueryTriggerInteraction.Ignore))
-                {
-                    if (hit.collider.transform.IsChildOf(p.Owner))
-                    {
-                        p.Position = next;
-                        remaining -= travel;
-                        continue;
-                    }
-
-                    bool isEnemy = hit.collider.GetComponentInParent<EnemyAgent>() != null;
-                    HandleHit(p, hit.point, hit.normal, hit.collider, isEnemy);
-                    if (!p.Alive) return;
-                    next = hit.point - dir * 0.02f;
-                    remaining -= (next - p.Position).magnitude;
-                    p.Position = next;
-                    dir = p.Direction;
-                    continue;
-                }
-
-                p.Position = next;
-                remaining -= travel;
-            }
-
-            p.View.position = p.Position;
-        }
-
-        private void HandleHit(Projectile p, Vector3 point, Vector3 normal, Collider collider, bool isEnemy)
-        {
-            EnemyAgent enemy = collider.GetComponentInParent<EnemyAgent>();
-            if (isEnemy && enemy != null)
-            {
-                enemy.TakeDamage(DamageInfo.Of(p.Spec.Damage, DamageType.Bullet), point - p.Direction * 0.2f);
-                if (p.Spec.Ignites) Ignite(enemy, p.Spec.BurnDps, p.Spec.BurnSeconds);
-                if (_blood != null) _blood.SpawnBlood(point, p.Direction, 0.5f);
-                if (_audio != null) _audio.Hit();
-                if (_rig != null) _rig.Shake(0.08f);
-                Explode(p, point);
-                p.Alive = false;
-                return;
-            }
-
-            Explode(p, point);
-
-            if (p.BouncesLeft > 0 && !p.Spec.ExplodeOnBounce)
-            {
-                p.BouncesLeft--;
-                Vector3 reflected = Vector3.Reflect(p.Direction, normal);
-                reflected.y = 0f;
-                p.Direction = reflected.normalized;
-                p.Spec.Speed *= 0.85f;
-                p.Spec.Damage *= 0.9f;
-                p.Position = point + p.Direction * 0.25f;
-                p.View.position = p.Position;
-                return;
-            }
-
-            if (p.Spec.ExplodeOnBounce && p.BouncesLeft > 0)
-            {
-                p.BouncesLeft--;
-                Vector3 reflected = Vector3.Reflect(p.Direction, normal);
-                reflected.y = 0f;
-                p.Direction = reflected.normalized;
-                p.Position = point + p.Direction * 0.25f;
-                p.View.position = p.Position;
-                return;
-            }
-
-            p.Alive = false;
-        }
-
-        private void Explode(Projectile p, Vector3 point)
-        {
-            if (p.Spec.ExplosionRadius <= 0f) return;
-
-            Collider[] hits = Physics.OverlapSphere(point, p.Spec.ExplosionRadius);
-            for (int i = 0; i < hits.Length; i++)
-            {
-                EnemyAgent enemy = hits[i].GetComponentInParent<EnemyAgent>();
-                if (enemy == null) continue;
-                float dist = Vector3.Distance(point, enemy.transform.position);
-                float falloff = 1f - Mathf.Clamp01(dist / p.Spec.ExplosionRadius) * 0.6f;
-                enemy.TakeDamage(DamageInfo.Of(p.Spec.ExplosionDamage * falloff, DamageType.Explosion), point);
-                if (p.Spec.ExplosionIgnites) Ignite(enemy, p.Spec.BurnDps, p.Spec.BurnSeconds);
-            }
-
-            if (_blood != null) _blood.Sparks(point, Vector3.up);
-            if (_audio != null) _audio.Explosion();
-            if (_rig != null) _rig.Shake(0.45f);
-            Flash(point, p.Spec.ExplosionRadius);
-        }
-
-        private void Flash(Vector3 point, float radius)
-        {
-            GameObject go = new GameObject("ExplosionFlash");
-            go.transform.SetParent(_root, false);
-            go.transform.position = point + Vector3.up * 0.6f;
-            Light light = go.AddComponent<Light>();
-            light.type = LightType.Point;
-            light.range = radius * 2.6f;
-            light.intensity = 5.5f;
-            light.color = new Color(1f, 0.55f, 0.2f);
-            _flashes.Add(light);
-        }
-
-        private void Ignite(EnemyAgent enemy, float dps, float seconds)
-        {
-            if (enemy == null || dps <= 0f) return;
-            _burns[enemy] = BurnState.Start(dps, seconds);
-            enemy.SetBurning(true);
-        }
-
-        private void UpdateBurns(float dt)
-        {
-            if (_burns.Count == 0) return;
-            List<EnemyAgent> dead = null;
-            foreach (KeyValuePair<EnemyAgent, BurnState> pair in _burns)
-            {
-                EnemyAgent enemy = pair.Key;
-                if (enemy == null || !enemy.IsAlive)
-                {
-                    if (dead == null) dead = new List<EnemyAgent>();
-                    dead.Add(enemy);
-                    continue;
-                }
-                BurnState state = pair.Value;
-                float damage = state.Step(dt);
-                if (damage > 0f)
-                {
-                    enemy.TakeDamage(DamageInfo.Of(damage, DamageType.Fire), enemy.transform.position);
-                    if (_blood != null && _rng.Chance(0.25f)) _blood.Sparks(enemy.transform.position + Vector3.up, Vector3.up);
-                }
-                if (state.Remaining <= 0f)
-                {
-                    enemy.SetBurning(false);
-                    if (dead == null) dead = new List<EnemyAgent>();
-                    dead.Add(enemy);
+                    V2 offset = b.Spiral.Step(dt, 6.5f);
+                    next = b.SpiralCenter + new Vector3(offset.X, 0f, offset.Z);
                 }
                 else
                 {
-                    _burns[enemy] = state;
+                    next = b.Position + b.Velocity * dt;
                 }
-            }
-            if (dead != null)
-            {
-                for (int i = 0; i < dead.Count; i++)
+
+                Vector3 delta = next - b.Position;
+                float dist = delta.magnitude;
+                if (dist > 0.0005f)
                 {
-                    if (dead[i] != null) dead[i].SetBurning(false);
-                    _burns.Remove(dead[i]);
+                    Vector3 dir = delta / dist;
+                    RaycastHit hit;
+                    if (Physics.SphereCast(b.Position, b.Spec.Radius + 0.04f, dir, out hit, dist, b.Mask, QueryTriggerInteraction.Ignore))
+                    {
+                        HandleHit(b, hit, dir);
+                    }
+                    else
+                    {
+                        b.Position = next;
+                    }
+                }
+
+                if (!b.Active) continue;
+                b.Go.transform.position = b.Position;
+                if (!b.SpiralActive && b.Velocity.sqrMagnitude > 0.01f)
+                {
+                    b.Go.transform.rotation = Quaternion.LookRotation(b.Velocity.normalized, Vector3.up);
+                }
+                else if (b.SpiralActive)
+                {
+                    b.Go.transform.Rotate(Vector3.forward, 720f * dt, Space.Self);
+                }
+
+                if (b.Life <= 0f)
+                {
+                    if (b.Spec.IsExplosive) Explode(b.Position, b.Spec.ExplosionRadius, b.Spec.ExplosionDamage, b.Spec.ExplosionIgnites, b.FromPlayer);
+                    Despawn(b);
                 }
             }
         }
 
-        private void KillProjectile(Projectile p)
+        private bool HandleHit(Bullet b, RaycastHit hit, Vector3 dir)
         {
-            p.Alive = false;
-            if (p.Spec.IsExplosive && p.Spec.ExplosionDamage > 0f) Explode(p, p.Position);
-            if (p.View != null) Destroy(p.View.gameObject);
+            Vector3 point = hit.point;
+            Vector3 normal = hit.normal;
+            EnemyAgent enemy = hit.collider.GetComponentInParent<EnemyAgent>();
+            PlayerPawn player = hit.collider.GetComponentInParent<PlayerPawn>();
+
+            if (enemy != null && b.FromPlayer)
+            {
+                if (!enemy.IsDead)
+                {
+                    enemy.TakeDamage(DamageInfo.Of(b.Spec.Damage, DamageType.Bullet), point, dir);
+                    if (b.Spec.Ignites) enemy.ApplyBurn(b.Spec.BurnDps, b.Spec.BurnSeconds);
+                    BloodSystem.I.SpawnBlood(point, -dir, Mathf.Clamp(b.Spec.Damage / 16f, 0.4f, 2f), Palette.BloodBright);
+                    BloodSystem.I.SpawnSparks(point, -dir, 3);
+                }
+                if (b.Spec.IsExplosive)
+                {
+                    Explode(point, b.Spec.ExplosionRadius, b.Spec.ExplosionDamage, b.Spec.ExplosionIgnites, true);
+                    Despawn(b);
+                    return true;
+                }
+                if (b.Bounces > 0)
+                {
+                    b.Bounces--;
+                    b.Velocity = Vector3.Reflect(b.Velocity, normal).normalized * b.Spec.Speed;
+                    b.Position = point + normal * 0.2f;
+                    return true;
+                }
+                Despawn(b);
+                return true;
+            }
+
+            if (player != null && !b.FromPlayer)
+            {
+                player.TakeDamage(b.Spec.Damage, DamageType.Bullet, false);
+                BloodSystem.I.SpawnSparks(point, normal, 4);
+                Despawn(b);
+                return true;
+            }
+
+            if (player != null) return false;
+
+            // Попадание в мир: искры, рикошет или взрыв.
+            if (b.Spec.IsExplosive)
+            {
+                BloodSystem.I.SpawnSparks(point, normal, 5);
+                Explode(point, b.Spec.ExplosionRadius, b.Spec.ExplosionDamage, b.Spec.ExplosionIgnites, b.FromPlayer);
+                Despawn(b);
+                return true;
+            }
+
+            if (b.Bounces > 0)
+            {
+                b.Bounces--;
+                b.Velocity = Vector3.Reflect(b.Velocity, normal).normalized * b.Spec.Speed;
+                b.Position = point + normal * 0.25f;
+                BloodSystem.I.SpawnSparks(point, normal, 2);
+                Sfx.Play(AudioSynth.HitFlesh, point, 0.15f, 1.8f);
+                if (b.Spec.ExplodeOnBounce) Explode(point, b.Spec.ExplosionRadius, b.Spec.ExplosionDamage, b.Spec.ExplosionIgnites, b.FromPlayer);
+                return true;
+            }
+
+            BloodSystem.I.SpawnSparks(point, normal, 4);
+            Despawn(b);
+            return true;
         }
 
-        public void OnLootPicked()
+        public void Explode(Vector3 point, float radius, float damage, bool ignite, bool fromPlayer)
         {
-            if (_audio != null) _audio.Pickup();
+            if (radius <= 0f) return;
+            Collider[] hits = Physics.OverlapSphere(point, radius, 1 << 8);
+            for (int i = 0; i < hits.Length; i++)
+            {
+                EnemyAgent enemy = hits[i].GetComponentInParent<EnemyAgent>();
+                if (enemy == null || enemy.IsDead) continue;
+                float dist = Vector3.Distance(point, enemy.transform.position);
+                float dmg = CombatMath.ExplosionFalloff(damage, dist, radius);
+                if (dmg <= 0f) continue;
+                enemy.TakeDamage(DamageInfo.Of(dmg, DamageType.Explosion), enemy.transform.position + Vector3.up, (enemy.transform.position - point).normalized);
+                if (ignite) enemy.ApplyBurn(damage * 0.4f, 3f);
+            }
+
+            if (fromPlayer && PlayerPawn.I != null)
+            {
+                float d = Vector3.Distance(point, PlayerPawn.I.transform.position);
+                if (d < radius * 0.8f) PlayerPawn.I.TakeDamage(damage * 0.22f, DamageType.Explosion, true);
+            }
+
+            BloodSystem.I.SpawnExplosion(point, radius);
+            Sfx.Play(AudioSynth.Explosion, point, 0.7f, Random.Range(0.9f, 1.05f));
+            if (PlayerPawn.I != null)
+            {
+                float d = Vector3.Distance(point, PlayerPawn.I.transform.position);
+                if (CameraRig.I != null && d < 20f) CameraRig.I.AddShake(Mathf.Clamp01(1f - d / 20f) * 0.9f);
+            }
+            ExplosionFlash(point, radius);
         }
 
-        public void Clear()
+        private void ExplosionFlash(Vector3 point, float radius)
         {
-            for (int i = 0; i < _projectiles.Count; i++) if (_projectiles[i].View != null) Destroy(_projectiles[i].View.gameObject);
-            _projectiles.Clear();
-            _burns.Clear();
+            GameObject go = new GameObject("ExplosionLight");
+            go.transform.SetParent(transform, false);
+            go.transform.position = point + Vector3.up * 1.2f;
+            Light light = go.AddComponent<Light>();
+            light.type = LightType.Point;
+            light.color = new Color(1f, 0.45f, 0.12f);
+            light.intensity = 14f;
+            light.range = radius * 5f;
+            light.shadows = LightShadows.None;
+            ExplosionLightFx fx = go.AddComponent<ExplosionLightFx>();
+            fx.Life = 0.18f;
+        }
+
+        private void OnDestroy()
+        {
+            if (I == this) I = null;
+        }
+    }
+
+    public sealed class ExplosionLightFx : MonoBehaviour
+    {
+        public float Life = 0.2f;
+        private Light _light;
+
+        private void Awake()
+        {
+            _light = GetComponent<Light>();
+        }
+
+        private void Update()
+        {
+            Life -= Time.deltaTime;
+            if (_light != null) _light.intensity = Mathf.MoveTowards(_light.intensity, 0f, Time.deltaTime * 90f);
+            if (Life <= 0f) Destroy(gameObject);
         }
     }
 }
