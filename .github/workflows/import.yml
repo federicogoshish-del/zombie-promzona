@@ -1,0 +1,24 @@
+name: Import project sources
+on:
+  push:
+    branches: [ main ]
+permissions:
+  contents: write
+jobs:
+  import:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unpack archive
+        run: |
+          set -e
+          if [ ! -f .import-trigger ]; then echo "No import trigger, skip"; exit 0; fi
+          cat .import/part*.txt | tr -d '\n' | base64 -d > /tmp/src.tar.xz
+          echo "ce7faaf64856fa21dcd965457b7ff59c5428aa62cf7027b3512e18ad0113f8a6  /tmp/src.tar.xz" | sha256sum -c -
+          tar xJf /tmp/src.tar.xz -C .
+          rm -rf .import .import-trigger
+          git config user.name "zombie-import"
+          git config user.email "zombie-import@users.noreply.github.com"
+          git add -A
+          git commit -m "Import Unity project sources"
+          git push
